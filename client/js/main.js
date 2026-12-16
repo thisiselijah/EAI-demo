@@ -1,0 +1,917 @@
+// EAI Demo client：把各部分接起來。訊息格式見 ../../PROTOCOL.md
+
+import { PiConnection } from "./connection.js";
+import {
+  CameraSource, SequenceSource, VideoSource,
+  centerSquare, filesFromDrop, filesFromInput, groupImageFiles,
+} from "./sources.js";
+import { MemoryChart, Sparkline } from "./charts.js";
+import { fillLabelSelect, labelName, objectCode } from "./core50.js";
+import { decodeThrottled, download, fmt, stamp, store } from "./format.js";
+import { FramePump } from "./framepump.js";
+import { Learner } from "./learn.js";
+import { EventLog } from "./log.js";
+
+const $ = (id) => document.getElementById(id);
+const PROTOCOL = 1;
+const DEFAULT_PORT = 8765;
+const MAX_SAMPLES = 60000; // 每秒 4 筆約 4 小時
+const STALE_MS = 3000;
+const SPARK_MS = 5 * 60e3;
+const ENCODE = { format: "jpeg", quality: 0.92, preferOriginal: true };
+
+const app = {
+  conn: new PiConnection(),
+  hello: null,
+  everOpen: false,
+  failStreak: 0,
+  piState: null,
+  piDetail: "",
+  remat: null, // 樹莓派確認過的值
+  rematPending: null, // 已送出、等樹莓派確認的值
+  rematTimer: 0,
+  limit: 1024,
+  inputSize: 128,
+  learned: new Set(),
+  samples: [], // {t, mem, memPeak, temp, mhz, cpu, throttled}
+  lastTelemetryAt: -Infinity,
+  source: null,
+  library: [],
+  loadToken: 0,
+  lastResultAt: -Infinity,
+  recent: [], // 最近 30 張有正確答案的結果
+  timeoutLoggedAt: -Infinity,
+};
+
+const num = (v) => (typeof v === "number" ? v : v === null || v === undefined || v === "" ? NaN : Number(v));
+const piBusy = () => app.piState === "learning" || app.piState === "loading";
+
+// ------------------------------------------------------------------ 元件
+
+const log = new EventLog({ toggle: $("log-toggle"), count: $("log-count"), last: $("log-last"), list: $("log-list") });
+
+const learner = new Learner({
+  conn: app.conn,
+  els: {
+    panel: document.querySelector(".learn"),
+    progress: $("learn-progress"), steps: $("lp-steps"), phase: $("lp-phase"), time: $("lp-time"),
+    loss: $("lp-loss"), eta: $("lp-eta"), mosaic: $("mosaic"), mosaicBox: $("mosaic-box"), mosaicCap: $("mosaic-cap"),
+    tbody: $("runs-body"), empty: $("runs-empty"),
+  },
+  getSamples: () => app.samples,
+  getLimit: () => app.limit,
+  log: (text, level) => log.add(text, level),
+  onChange: () => {
+    refreshControls();
+    chart.schedule();
+  },
+});
+
+const chart = new MemoryChart($("mem-chart"), $("mem-tip"), () => ({
+  samples: app.samples, runs: learner.runs, limit: app.limit, live: isLive(),
+}));
+const tempSpark = new Sparkline($("temp-spark"), { min: 40, max: 65, threshold: 80 });
+const clockSpark = new Sparkline($("clock-spark"), { min: 500, max: 1900 });
+
+const pump = new FramePump({
+  conn: app.conn,
+  encode: async () => {
+    const src = app.source;
+    if (!src) return null;
+    const frame = await src.encode(app.inputSize, ENCODE);
+    if (!frame) return null;
+    const gt = currentGt();
+    if (gt !== null) frame.gt = gt;
+    return frame;
+  },
+  allowed: () => Boolean(pump.maxFps > 0 && app.source?.playing && app.hello && !piBusy() && !learner.capturing),
+  onResult: (msg, info) => showPrediction(msg, info),
+  onTimeout: () => {
+    if (performance.now() - app.timeoutLoggedAt > 30000) {
+      app.timeoutLoggedAt = performance.now();
+      log.add("樹莓派 3 秒內沒有回覆辨識結果，繼續送下一張", "warn");
+    }
+  },
+});
+
+function isLive() {
+  return app.conn.isOpen && performance.now() - app.lastTelemetryAt < STALE_MS;
+}
+
+// ------------------------------------------------------------------ 連線
+
+function defaultUrl() {
+  const q = new URLSearchParams(location.search).get("ws");
+  if (q) return normalizeUrl(q);
+  const saved = store.get("eai.ws");
+  if (saved) return saved;
+  return `ws://${location.hostname || "localhost"}:${DEFAULT_PORT}/`;
+}
+
+/** 「192.168.0.42」→「ws://192.168.0.42:8765/」；http:// 改成 ws:// */
+function normalizeUrl(input) {
+  let s = String(input || "").trim();
+  if (!s) return null;
+  s = s.replace(/^http(s?):\/\//i, "ws$1://");
+  if (!/^wss?:\/\//i.test(s)) s = `ws://${s}`;
+  const hasPort = /^wss?:\/\/(\[[^\]]+\]|[^/:]+):\d+/i.test(s);
+  try {
+    const u = new URL(s);
+    if (!hasPort) u.port = String(DEFAULT_PORT);
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function connectTo(url) {
+  store.set("eai.ws", url);
+  app.everOpen = false;
+  app.failStreak = 0;
+  app.conn.connect(url);
+  renderConn();
+}
+
+app.conn.on("state", (state) => {
+  if (state === "open") {
+    app.everOpen = true;
+    app.failStreak = 0;
+    const conn = app.conn;
+    setTimeout(() => {
+      if (conn.isOpen && !app.hello) log.add("連上了，但 3 秒內沒有收到 hello，樹莓派端請先送 hello（見 PROTOCOL.md）", "warn");
+    }, 3000);
+  }
+  renderConn();
+  renderRemat();
+  renderPiState();
+  refreshControls();
+});
+
+app.conn.on("closed", ({ code, wasOpen }) => {
+  pump.reset();
+  app.hello = null;
+  app.rematPending = null;
+  clearTimeout(app.rematTimer);
+  if (code === 1009) {
+    log.add("訊息太大被樹莓派拒收：learn 的畫面超過 websockets 的 max_size，樹莓派端請設 max_size=16 * 2**20", "error");
+    if (learner.active?.status === "sending") learner.onError({ message: "learn 訊息太大，樹莓派拒收" });
+  } else if (wasOpen) {
+    log.add(`和樹莓派的連線中斷（代碼 ${code}），自動重連中`, "warn");
+    app.failStreak = 1; // 接下來重試失敗就不再重複提示
+  } else {
+    if (app.failStreak === 0) {
+      log.add(`連不上 ${app.conn.url}。請確認樹莓派上的 server 有在跑、IP 和埠號正確，會自動重試。`, "warn");
+    }
+    app.failStreak += 1;
+  }
+  renderConn();
+  renderRemat();
+  renderPiState();
+  refreshControls();
+});
+
+app.conn.on("problem", ({ message }) => log.add(message, "warn"));
+app.conn.on("rtt", () => renderConn());
+
+app.conn.on("hello", (m) => {
+  app.hello = m;
+  if (m.protocol !== PROTOCOL) {
+    log.add(`協定版本不同（樹莓派 ${m.protocol ?? "沒寫"}，client ${PROTOCOL}），部分功能可能不正常`, "warn");
+  }
+  $("dev-name").textContent = m.device || "—";
+  $("dev-model").textContent = m.model || "—";
+  $("dev-cut").textContent = Number.isFinite(m.cut) ? `ℓ = ${m.cut}` : "—";
+  if (Number.isFinite(m.input_size)) {
+    app.inputSize = m.input_size;
+    $("sent-size").textContent = `${m.input_size}×${m.input_size}`;
+  }
+  if (Number.isFinite(m.mem_limit_mib)) setLimit(m.mem_limit_mib);
+  app.remat = typeof m.remat === "boolean" ? m.remat : null;
+  app.rematPending = null;
+  if (Array.isArray(m.learned)) setLearned(m.learned);
+  setPiState(m.state ?? "idle", m.detail ?? "");
+  learner.onHello(m);
+  log.add(`已連上 ${m.device || "樹莓派"}${m.model ? `，模型 ${m.model}` : ""}${Number.isFinite(m.cut) ? `，ℓ = ${m.cut}` : ""}，remat ${app.remat === null ? "未知" : app.remat ? "開" : "關"}`);
+  renderRemat();
+  refreshControls();
+});
+
+app.conn.on("telemetry", (m) => {
+  const mem = num(m.mem_mib);
+  if (!Number.isFinite(mem)) return;
+  const s = {
+    t: Date.now(), mem, memPeak: num(m.mem_peak_mib), temp: num(m.temp_c), mhz: num(m.arm_mhz),
+    cpu: num(m.cpu_pct), throttled: m.throttled ?? null,
+  };
+  if (Number.isFinite(num(m.mem_limit_mib)) && num(m.mem_limit_mib) !== app.limit) setLimit(num(m.mem_limit_mib));
+  app.samples.push(s);
+  if (app.samples.length > MAX_SAMPLES) app.samples.splice(0, app.samples.length - MAX_SAMPLES);
+  app.lastTelemetryAt = performance.now();
+  renderTelemetry(s);
+  chart.schedule();
+});
+
+app.conn.on("status", (m) => {
+  if (typeof m.state === "string") setPiState(m.state, m.detail ?? "");
+  else if (typeof m.detail === "string") setPiState(app.piState, m.detail);
+  if (typeof m.remat === "boolean") confirmRemat(m.remat);
+  if (Array.isArray(m.learned)) setLearned(m.learned);
+  learner.onStatus(m);
+  refreshControls();
+});
+
+app.conn.on("prediction", (m) => pump.handle(m));
+app.conn.on("learn_progress", (m) => learner.onProgress(m));
+
+app.conn.on("learn_done", (m) => {
+  const r = learner.onDone(m);
+  if (Array.isArray(m.learned)) setLearned(m.learned);
+  else if (Number.isInteger(r.label)) setLearned([...app.learned, r.label]);
+});
+
+app.conn.on("learn_failed", (m) => {
+  learner.onFailed(m);
+  if (m.reason === "oom") {
+    const rec = document.querySelector(".recorder");
+    rec.dataset.oom = "true";
+    setTimeout(() => delete rec.dataset.oom, 1300);
+  }
+});
+
+app.conn.on("error", (m) => {
+  log.add(`樹莓派回報：${m.message || "錯誤"}`, "error");
+  if (m.ref === "set_remat") {
+    app.rematPending = null;
+    clearTimeout(app.rematTimer);
+    renderRemat();
+  }
+  if (m.ref === "learn") learner.onError(m);
+});
+
+function renderConn() {
+  const c = app.conn;
+  const btn = $("conn-btn");
+  const host = c.url ? c.url.replace(/^wss?:\/\//, "").replace(/\/$/, "") : "";
+  let state = c.state;
+  let text = "未連線";
+  let sub = "按這裡設定位址";
+  if (c.state === "open") {
+    const quiet = performance.now() - app.lastTelemetryAt > STALE_MS;
+    state = quiet ? "stale" : "open";
+    text = quiet ? "已連線，沒有資料" : "已連線";
+    sub = `${host}${c.rtt !== null ? `　${Math.round(c.rtt)} ms` : ""}`;
+  } else if (c.state === "connecting") {
+    text = "連線中…";
+    sub = host;
+  } else if (c.state === "closed") {
+    const left = Math.ceil((c.nextRetryAt - Date.now()) / 1000);
+    text = app.everOpen ? "連線中斷" : "連不上";
+    sub = left > 0 ? `${host}，${left} 秒後重試` : `${host}，重試中`;
+  }
+  btn.dataset.state = state;
+  $("conn-text").textContent = text;
+  $("conn-sub").textContent = sub;
+  btn.title = "設定樹莓派的位址";
+}
+
+// 連線對話框
+const dlg = $("conn-dialog");
+$("conn-btn").addEventListener("click", () => {
+  $("conn-url").value = app.conn.url ?? defaultUrl();
+  $("conn-url").setCustomValidity("");
+  dlg.showModal();
+  $("conn-url").select();
+});
+$("conn-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = $("conn-url");
+  const url = normalizeUrl(input.value);
+  if (!url) {
+    input.setCustomValidity("請輸入像 ws://192.168.0.42:8765 的位址");
+    input.reportValidity();
+    return;
+  }
+  dlg.close();
+  connectTo(url);
+  log.add(`連線到 ${url}`);
+});
+$("conn-url").addEventListener("input", (e) => e.target.setCustomValidity(""));
+$("conn-cancel").addEventListener("click", () => dlg.close());
+$("conn-disconnect").addEventListener("click", () => {
+  dlg.close();
+  app.conn.disconnect();
+  app.hello = null;
+  log.add("已中斷連線");
+  renderConn();
+  renderRemat();
+  refreshControls();
+});
+
+// ------------------------------------------------------------------ remat
+
+function renderRemat() {
+  const box = $("remat");
+  const sw = $("remat-switch");
+  const known = app.conn.isOpen && app.hello && app.remat !== null;
+  const pending = app.rematPending !== null;
+  const state = !known ? "unknown" : pending ? "pending" : app.remat ? "on" : "off";
+  box.dataset.state = state;
+  sw.setAttribute("aria-checked", String(Boolean(pending ? app.rematPending : app.remat)));
+  $("remat-state").textContent = !known ? "—"
+    : pending ? "等樹莓派確認" : app.remat ? "開" : "關";
+  const busy = piBusy() || learner.busy;
+  sw.disabled = !known || pending || busy;
+  sw.title = !known ? "連上樹莓派後才能切換" : busy ? "學習或載入中不能切換" : sw.dataset.hint;
+}
+
+function confirmRemat(value) {
+  const changed = app.remat !== value;
+  app.remat = value;
+  if (app.rematPending !== null) {
+    if (app.rematPending !== value) log.add(`樹莓派沒有照要求切換，remat 維持${value ? "開" : "關"}`, "warn");
+    app.rematPending = null;
+    clearTimeout(app.rematTimer);
+  }
+  if (changed) log.add(`remat 已${value ? "開啟" : "關閉"}`);
+  renderRemat();
+  refreshControls();
+}
+
+$("remat-switch").addEventListener("click", () => {
+  if ($("remat-switch").disabled) return;
+  const want = !app.remat;
+  if (!app.conn.send({ type: "set_remat", enabled: want })) return;
+  app.rematPending = want;
+  clearTimeout(app.rematTimer);
+  app.rematTimer = setTimeout(() => {
+    if (app.rematPending === null) return;
+    app.rematPending = null;
+    log.add("樹莓派 5 秒內沒有確認 remat 切換，維持原本的設定", "warn");
+    renderRemat();
+  }, 5000);
+  renderRemat();
+});
+
+// ------------------------------------------------------------------ 樹莓派狀態、溫度、時脈
+
+function setPiState(state, detail) {
+  const prev = app.piState;
+  app.piState = state;
+  app.piDetail = detail || "";
+  if (prev !== state && state === "error") log.add(`樹莓派回報錯誤${detail ? `：${detail}` : ""}`, "error");
+  if (prev !== state && state === "loading" && detail) log.add(`樹莓派：${detail}`);
+  renderPiState();
+  renderRemat();
+}
+
+function renderPiState() {
+  const names = { idle: "待命", learning: "學習中", loading: "載入中", error: "錯誤" };
+  let text = names[app.piState] ?? app.piState ?? "—";
+  if (app.piState === "idle" && performance.now() - app.lastResultAt < 2000) text = "辨識中";
+  if (!app.conn.isOpen) text = "未連線";
+  $("pi-state").textContent = text;
+  $("meter-state").dataset.state = app.conn.isOpen ? app.piState ?? "" : "";
+  const last = app.samples[app.samples.length - 1];
+  const cpu = last && Number.isFinite(last.cpu) && isLive() ? `CPU ${fmt(last.cpu)}%` : "";
+  $("pi-detail").textContent = app.conn.isOpen ? [app.piDetail, cpu].filter(Boolean).join("　") : "";
+}
+
+function setLimit(v) {
+  app.limit = v;
+  $("mem-limit").textContent = fmt(v);
+  $("brand-limit").textContent = v % 1024 === 0 ? `${v / 1024} GiB` : `${fmt(v)} MiB`;
+  chart.schedule();
+}
+
+function setLearned(list) {
+  app.learned = new Set(list.filter(Number.isInteger));
+  fillLabelSelect($("learn-label"), { emptyText: "選擇物件…", learned: app.learned });
+}
+
+function renderTelemetry(s) {
+  const now = Date.now();
+  $("mem-now").textContent = fmt(s.mem);
+  $("mem-now").classList.toggle("over", s.mem > app.limit);
+  let peak = s.mem;
+  const from = chart.windowMs ? now - chart.windowMs : 0;
+  for (let i = app.samples.length - 1; i >= 0 && app.samples[i].t >= from; i--) {
+    if (app.samples[i].mem > peak) peak = app.samples[i].mem;
+  }
+  $("mem-peak").textContent = fmt(peak);
+  $("mem-peak").classList.toggle("over", peak > app.limit);
+
+  $("temp-val").textContent = fmt(s.temp, 1);
+  $("meter-temp").dataset.level = s.temp >= 80 ? "bad" : s.temp >= 75 ? "warn" : "";
+  $("clock-val").textContent = fmt(s.mhz);
+  const sparkFrom = Math.min(now - 30e3, Math.max(now - SPARK_MS, app.samples[0].t));
+  tempSpark.draw(app.samples, "temp", sparkFrom, now);
+  clockSpark.draw(app.samples, "mhz", sparkFrom, now);
+
+  const thr = decodeThrottled(s.throttled);
+  const flags = $("throttle-flags");
+  const items = [];
+  if (thr) {
+    if (thr.ok) items.push(["", "沒有降頻或電壓不足"]);
+    thr.now.forEach((t) => items.push(["now", t]));
+    thr.past.forEach((t) => items.push(["past", t]));
+  }
+  const sig = items.map((i) => i.join(":")).join("|");
+  if (flags.dataset.sig !== sig) {
+    flags.dataset.sig = sig;
+    flags.replaceChildren(...items.map(([level, text]) => {
+      const li = document.createElement("li");
+      if (level) li.dataset.level = level;
+      li.textContent = text;
+      return li;
+    }));
+  }
+  const throttledNow = thr && thr.now.length > 0;
+  $("meter-clock").dataset.level = throttledNow ? "bad" : "";
+  $("clock-hint").textContent = throttledNow ? `正在降頻：${thr.now.join("、")}` : "閒置時降到 600 MHz 是正常的";
+  renderPiState();
+}
+
+// ------------------------------------------------------------------ 輸入來源
+
+const view = $("view");
+const viewCtx = view.getContext("2d");
+let viewBox = { w: 0, h: 0, dpr: 1 };
+new ResizeObserver(() => {
+  const r = view.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  view.width = Math.max(1, Math.round(r.width * dpr));
+  view.height = Math.max(1, Math.round(r.height * dpr));
+  viewBox = { w: r.width, h: r.height, dpr };
+}).observe(view);
+const fontFamily = getComputedStyle(document.documentElement).getPropertyValue("--font").trim();
+
+function drawViewfinder() {
+  const { w: cw, h: ch, dpr } = viewBox;
+  if (!cw) return;
+  const ctx = viewCtx;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+  const src = app.source;
+  const d = src?.drawable;
+  if (!d) return;
+  const { w, h } = src.frameSize;
+  if (!w || !h) return;
+  const scale = Math.min(cw / w, ch / h);
+  const dw = w * scale;
+  const dh = h * scale;
+  const dx = (cw - dw) / 2;
+  const dy = (ch - dh) / 2;
+  ctx.imageSmoothingEnabled = Math.max(w, h) > 256;
+  ctx.drawImage(d, dx, dy, dw, dh);
+
+  // 送給樹莓派的範圍：中央正方形，外面調暗
+  const { sx, sy, s } = centerSquare(w, h);
+  const cx = dx + sx * scale;
+  const cy = dy + sy * scale;
+  const cs = s * scale;
+  ctx.fillStyle = "rgba(21, 26, 58, 0.62)";
+  if (cx - dx > 0.5) {
+    ctx.fillRect(dx, dy, cx - dx, dh);
+    ctx.fillRect(cx + cs, dy, dx + dw - cx - cs, dh);
+  }
+  if (cy - dy > 0.5) {
+    ctx.fillRect(dx, dy, dw, cy - dy);
+    ctx.fillRect(dx, cy + cs, dw, dy + dh - cy - cs);
+  }
+  const k = Math.min(22, cs * 0.12);
+  const ins = 6;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (const [x, y, fx, fy] of [
+    [cx + ins, cy + ins, 1, 1], [cx + cs - ins, cy + ins, -1, 1],
+    [cx + ins, cy + cs - ins, 1, -1], [cx + cs - ins, cy + cs - ins, -1, -1],
+  ]) {
+    ctx.moveTo(x, y + fy * k);
+    ctx.lineTo(x, y);
+    ctx.lineTo(x + fx * k, y);
+  }
+  ctx.stroke();
+
+  ctx.font = `12px ${fontFamily}`;
+  ctx.textBaseline = "middle";
+  const chip = (text, x, y, alignRight) => {
+    const tw = ctx.measureText(text).width;
+    const bx = alignRight ? x - tw - 12 : x;
+    ctx.fillStyle = "rgba(21, 26, 58, 0.78)";
+    ctx.fillRect(bx, y, tw + 12, 20);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(text, bx + 6, y + 10.5);
+  };
+  chip(`送往樹莓派 ${app.inputSize}×${app.inputSize}`, cx + ins + 4, cy + cs - ins - 26, false);
+  const pos = src.position;
+  if (pos.length) chip(`${pos.index + 1} / ${pos.length}`, cx + cs - ins - 4, cy + ins + 4, true);
+
+  let frac = null;
+  if (pos.length) frac = (pos.index + 1) / pos.length;
+  else if (pos.duration) frac = pos.time / pos.duration;
+  if (frac !== null) {
+    ctx.fillStyle = "rgba(255, 255, 255, 0.22)";
+    ctx.fillRect(0, ch - 3, cw, 3);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, ch - 3, cw * frac, 3);
+  }
+}
+
+function showBusy(text, banner = false) {
+  const el = $("vf-busy");
+  el.textContent = text;
+  el.dataset.mode = banner ? "banner" : "";
+  el.hidden = false;
+}
+
+function hideBusy() {
+  $("vf-busy").hidden = true;
+}
+
+async function useSource(src) {
+  const token = ++app.loadToken;
+  app.source?.destroy();
+  app.source = null;
+  pump.reset();
+  refreshControls();
+  $("vf-empty").hidden = true;
+  showBusy("載入中…");
+  try {
+    await src.load((done, total) => {
+      if (token === app.loadToken) showBusy(`載入 ${done} / ${total} 張`);
+    });
+  } catch (err) {
+    src.destroy();
+    if (token === app.loadToken) {
+      hideBusy();
+      $("vf-empty").hidden = false;
+      log.add(err?.message ?? String(err), "error");
+    }
+    return;
+  }
+  if (token !== app.loadToken) {
+    src.destroy();
+    return;
+  }
+  hideBusy();
+  app.source = src;
+  $("src-desc").textContent = `${src.name}，${src.describe()}`;
+  $("clip-select").title = `${src.name}，${src.describe()}`;
+  setGt(src.gt);
+  src.play();
+  refreshControls();
+  log.add(`載入 ${src.name}（${src.describe()}）${src.gt !== null ? `，正確答案 ${labelName(src.gt)}` : ""}`);
+}
+
+function setLibrary(groups) {
+  app.library = groups;
+  const sel = $("clip-select");
+  const many = groups.length > 1;
+  sel.hidden = !many;
+  $("src-desc").hidden = many;
+  sel.replaceChildren(...groups.map((g, i) => {
+    const o = document.createElement("option");
+    o.value = String(i);
+    o.textContent = `${g.name}${g.label !== null ? `　${labelName(g.label)}` : ""}（${g.items.length} 張）`;
+    return o;
+  }));
+}
+
+async function handleEntries(entries) {
+  const videos = entries.filter(({ file }) => file.type.startsWith("video/") || /\.(mp4|webm|mov|m4v|ogv|mkv)$/i.test(file.name));
+  if (videos.length) {
+    setLibrary([]);
+    await useSource(new VideoSource(videos[0].file));
+    return;
+  }
+  const groups = groupImageFiles(entries);
+  if (!groups.length) {
+    log.add("沒有找到影片或圖片檔", "warn");
+    return;
+  }
+  setLibrary(groups);
+  await useSource(new SequenceSource(groups[0]));
+}
+
+$("btn-folder").addEventListener("click", () => $("file-folder").click());
+$("btn-video").addEventListener("click", () => $("file-video").click());
+for (const id of ["file-folder", "file-video"]) {
+  $(id).addEventListener("change", (e) => {
+    const entries = filesFromInput(e.target);
+    e.target.value = "";
+    if (entries.length) handleEntries(entries);
+  });
+}
+$("btn-camera").addEventListener("click", () => {
+  setLibrary([]);
+  useSource(new CameraSource());
+});
+$("clip-select").addEventListener("change", (e) => {
+  const g = app.library[Number(e.target.value)];
+  if (g) useSource(new SequenceSource(g));
+});
+
+function togglePlay() {
+  const src = app.source;
+  if (!src) return;
+  if (src.playing) src.pause();
+  else src.play();
+  refreshControls();
+}
+$("btn-play").addEventListener("click", togglePlay);
+
+document.addEventListener("keydown", (e) => {
+  if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target instanceof Element && e.target.closest("input, select, textarea, button, dialog, [contenteditable]")) return;
+  e.preventDefault();
+  togglePlay();
+});
+
+// 拖放
+const zone = $("drop-zone");
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+zone.addEventListener("dragenter", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth += 1;
+  zone.classList.add("dragging");
+});
+zone.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+});
+zone.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) zone.classList.remove("dragging");
+});
+zone.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  zone.classList.remove("dragging");
+  try {
+    const entries = await filesFromDrop(e.dataTransfer);
+    if (entries.length) await handleEntries(entries);
+  } catch (err) {
+    log.add(`讀不到拖進來的檔案：${err?.message ?? err}`, "error");
+  }
+});
+// 拖到別的地方放開時，不要讓瀏覽器直接開啟檔案
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => e.preventDefault());
+
+// ------------------------------------------------------------------ 正確答案和辨識結果
+
+function currentGt() {
+  const v = $("gt-select").value;
+  return v === "" ? null : Number(v);
+}
+
+function setGt(label) {
+  const known = label !== null && label !== undefined;
+  $("gt-select").value = known ? String(label) : "";
+  // 不知道答案的新來源（例如攝影機）要自己選物件，免得沿用上一個標籤學錯
+  $("learn-label").value = known ? String(label) : "";
+  app.recent = [];
+  refreshControls();
+}
+
+$("gt-select").addEventListener("change", () => {
+  const gt = currentGt();
+  if (gt !== null && !learner.busy) $("learn-label").value = String(gt);
+  app.recent = [];
+  refreshControls();
+});
+$("learn-label").addEventListener("change", refreshControls);
+$("learn-n").addEventListener("input", refreshControls);
+$("fps-select").addEventListener("change", (e) => {
+  pump.maxFps = Number(e.target.value);
+  store.set("eai.fps", e.target.value);
+  log.add(pump.maxFps ? `辨識頻率改成每秒 ${pump.maxFps} 張` : "暫停辨識");
+});
+
+function pct(p) {
+  return Number.isFinite(p) ? `${Math.round(p * 100)}%` : "—";
+}
+
+function showPrediction(msg, { rtt, frame }) {
+  const img = $("sent-img");
+  img.src = `data:image/${frame.format};base64,${frame.image}`;
+  img.hidden = false;
+  $("sent-empty").hidden = true;
+  app.lastResultAt = performance.now();
+
+  const topk = (Array.isArray(msg.topk) ? msg.topk : []).filter((k) => Number.isInteger(k?.label)).slice(0, 5);
+  if (!topk.length) return;
+  const gt = Number.isInteger(frame.gt) ? frame.gt : null;
+  const top = topk[0];
+  $("pred-empty").hidden = true;
+  $("pred-top").hidden = false;
+  $("top1-name").textContent = labelName(top.label, top.name);
+  $("top1-code").textContent = objectCode(top.label);
+  $("top1-prob").textContent = pct(top.prob);
+  const verdict = $("verdict");
+  if (gt === null) {
+    verdict.textContent = "";
+    delete verdict.dataset.ok;
+  } else {
+    const ok = top.label === gt;
+    verdict.dataset.ok = String(ok);
+    verdict.textContent = ok ? "正確" : `答錯，應為 ${labelName(gt)}`;
+    app.recent.push(ok);
+    if (app.recent.length > 30) app.recent.shift();
+  }
+
+  $("topk").replaceChildren(...topk.map((k) => {
+    const li = document.createElement("li");
+    if (k.label === gt) li.dataset.gt = "true";
+    const name = document.createElement("span");
+    name.className = "k-name";
+    name.textContent = labelName(k.label, k.name);
+    const code = document.createElement("small");
+    code.textContent = objectCode(k.label);
+    name.append(code);
+    const prob = document.createElement("span");
+    prob.className = "k-prob";
+    prob.textContent = pct(k.prob);
+    const bar = document.createElement("span");
+    bar.className = "k-bar";
+    const fill = document.createElement("i");
+    fill.style.width = `${Math.max(0, Math.min(1, num(k.prob) || 0)) * 100}%`;
+    bar.append(fill);
+    li.append(name, prob, bar);
+    return li;
+  }));
+
+  $("st-rtt").textContent = `${Math.round(rtt)} ms`;
+  $("st-infer").textContent = Number.isFinite(num(msg.infer_ms)) ? `${Math.round(num(msg.infer_ms))} ms` : "—";
+  const n = app.recent.length;
+  const ok = app.recent.filter(Boolean).length;
+  $("st-acc").textContent = n ? `${Math.round((ok / n) * 100)}%（${ok}/${n}）` : "—";
+}
+
+// ------------------------------------------------------------------ 學習
+
+function learnBlocker() {
+  if (!app.conn.isOpen) return "先連上樹莓派。";
+  if (!app.hello) return "等待樹莓派回應。";
+  if (!app.source) return "先載入輸入：圖片資料夾、影片檔或攝影機。";
+  if (learner.busy) return "正在學習，完成後才能再學。";
+  if (app.piState === "learning") return "樹莓派正在學習。";
+  if (app.piState === "loading") return "樹莓派正在載入，請稍等。";
+  if (app.piState === "error") return "樹莓派回報錯誤，請看樹莓派端的 log。";
+  if ($("learn-label").value === "") return "選擇要學的物件。";
+  return null;
+}
+
+function learnCount() {
+  const n = parseInt($("learn-n").value, 10);
+  return Number.isFinite(n) ? Math.min(300, Math.max(4, n)) : 60;
+}
+
+function refreshControls() {
+  const src = app.source;
+  const play = $("btn-play");
+  play.disabled = !src;
+  play.dataset.playing = String(Boolean(src?.playing));
+  play.setAttribute("aria-label", src?.playing ? "暫停" : "播放");
+
+  const blocker = learnBlocker();
+  $("learn-btn").disabled = Boolean(blocker);
+  const why = $("learn-why");
+  why.style.color = "";
+  if (blocker) {
+    why.textContent = blocker;
+  } else if (src.kind === "camera") {
+    why.textContent = `按下後連續擷取約 ${Math.round(learnCount() / 10)} 秒，請在鏡頭前慢慢轉動物體。`;
+  } else {
+    why.textContent = `會從「${src.name}」平均擷取 ${learnCount()} 張，remat ${app.remat ? "開著" : "關著"}。`;
+    if (app.remat === false) {
+      why.textContent += `記憶體可能超過 ${$("brand-limit").textContent} 而被終止。`;
+      why.style.color = "var(--amber-text)";
+    }
+  }
+  $("learn-label").disabled = learner.busy;
+  $("learn-n").disabled = learner.busy;
+  renderRemat();
+}
+
+$("learn-btn").addEventListener("click", async () => {
+  if (learnBlocker()) return;
+  const src = app.source;
+  const label = Number($("learn-label").value);
+  const n = learnCount();
+  $("learn-n").value = String(n);
+  if (src.kind === "camera") showBusy("擷取中，請慢慢轉動物體", true);
+  try {
+    await learner.start({ source: src, label, n, remat: app.remat, size: app.inputSize });
+  } finally {
+    hideBusy();
+    refreshControls();
+  }
+});
+
+// ------------------------------------------------------------------ 圖表範圍、匯出
+
+for (const b of document.querySelectorAll(".seg button")) {
+  b.addEventListener("click", () => {
+    for (const o of document.querySelectorAll(".seg button")) o.setAttribute("aria-pressed", String(o === b));
+    chart.setWindow(Number(b.dataset.win));
+    store.set("eai.window", b.dataset.win);
+    const last = app.samples[app.samples.length - 1];
+    if (last) renderTelemetry(last);
+  });
+}
+
+function csvCell(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "number" && !Number.isFinite(v)) return "";
+  const s = String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+$("export-csv").addEventListener("click", () => {
+  if (!app.samples.length) {
+    log.add("還沒有記憶體資料可以下載", "warn");
+    return;
+  }
+  const runs = learner.runs.filter((r) => r.start);
+  const lines = ["time,unix_ms,mem_mib,mem_peak_mib,temp_c,arm_mhz,cpu_pct,throttled,learn_seq,learn_remat,learn_object"];
+  for (const s of app.samples) {
+    const r = runs.find((x) => s.t >= x.start && s.t <= (x.end ?? Infinity));
+    lines.push([
+      new Date(s.t).toISOString(), s.t, s.mem, s.memPeak, s.temp, s.mhz, s.cpu, s.throttled,
+      r?.seq, r ? r.remat : null, r && r.label !== null ? objectCode(r.label) : null,
+    ].map(csvCell).join(","));
+  }
+  download(`eai-memory-${stamp()}.csv`, `${lines.join("\n")}\n`, "text/csv");
+  log.add(`下載了 ${app.samples.length} 筆記憶體資料`);
+});
+
+$("export-json").addEventListener("click", () => {
+  const data = {
+    exported_at: new Date().toISOString(),
+    pi: app.hello,
+    mem_limit_mib: app.limit,
+    runs: learner.exportRuns(),
+  };
+  download(`eai-runs-${stamp()}.json`, JSON.stringify(data, null, 2), "application/json");
+  log.add(`下載了 ${learner.runs.length} 筆學習紀錄`);
+});
+
+// ------------------------------------------------------------------ 迴圈
+
+function loop(now) {
+  app.source?.tick(now);
+  drawViewfinder();
+  pump.tick(now);
+  requestAnimationFrame(loop);
+}
+
+let tickN = 0;
+setInterval(() => {
+  tickN += 1;
+  renderConn();
+  renderPiState();
+  if (learner.busy) learner.render();
+  const age = performance.now() - app.lastResultAt;
+  $("predict-panel").dataset.stale = String(Number.isFinite(age) && age > STALE_MS);
+  $("pred-age").textContent = Number.isFinite(age) ? (age < 1000 ? "剛剛更新" : `${Math.round(age / 1000)} 秒前`) : "";
+  const rate = pump.rate;
+  $("st-fps").textContent = rate === null ? "—" : `${rate.toFixed(1)} 張/秒`;
+  const note = $("chart-note");
+  const last = app.samples[app.samples.length - 1];
+  if (!app.conn.isOpen && last) {
+    note.hidden = false;
+    note.textContent = "沒有連線，曲線停在最後收到的資料";
+  } else if (app.conn.isOpen && last && !isLive()) {
+    note.hidden = false;
+    note.textContent = `${Math.round((performance.now() - app.lastTelemetryAt) / 1000)} 秒沒有收到記憶體資料`;
+  } else {
+    note.hidden = true;
+  }
+  chart.schedule();
+}, 250);
+
+// ------------------------------------------------------------------ 開始
+
+fillLabelSelect($("gt-select"), { emptyText: "不知道" });
+fillLabelSelect($("learn-label"), { emptyText: "選擇物件…" });
+$("gt-select").value = "";
+$("learn-label").value = "";
+
+const savedFps = store.get("eai.fps");
+if (savedFps && [...$("fps-select").options].some((o) => o.value === savedFps)) $("fps-select").value = savedFps;
+pump.maxFps = Number($("fps-select").value);
+
+const savedWin = store.get("eai.window");
+const winBtn = [...document.querySelectorAll(".seg button")].find((b) => b.dataset.win === savedWin);
+if (winBtn) winBtn.click();
+
+document.fonts?.ready.then(() => chart.schedule());
+connectTo(defaultUrl());
+refreshControls();
+renderConn();
+requestAnimationFrame(loop);

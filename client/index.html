@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EAI Demo｜樹莓派上的持續學習</title>
+  <link rel="preload" href="fonts/b612-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/b612-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23f3f9f4'/%3E%3Cpath d='M3 22h6l3-12 4 16 3-9 2 5h8' fill='none' stroke='%231e2a78' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M2 7h28' stroke='%23d0262d' stroke-width='2.5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <div class="file-warning" id="file-warning" hidden>
+    這個頁面要用 http 開啟，直接點兩下 index.html 不會動。請在 client 資料夾執行
+    <code>python3 -m http.server 8000</code>，再開 <code>http://localhost:8000</code>（或跑 <code>mock_pi.py</code>，它也會開這個頁面）。
+  </div>
+  <script>
+    if (location.protocol === "file:") document.getElementById("file-warning").hidden = false;
+  </script>
+  <header class="topbar">
+    <div class="brand">
+      <h1>EAI Demo</h1>
+      <p>樹莓派上的持續學習，訓練記憶體上限 <span id="brand-limit">1 GiB</span></p>
+    </div>
+
+    <dl class="device" aria-label="樹莓派資訊">
+      <div><dt>裝置</dt><dd id="dev-name">—</dd></div>
+      <div><dt>模型</dt><dd id="dev-model">—</dd></div>
+      <div><dt>切點</dt><dd id="dev-cut">—</dd></div>
+    </dl>
+
+    <button type="button" class="conn" id="conn-btn" data-state="idle" aria-haspopup="dialog" aria-controls="conn-dialog">
+      <span class="conn-dot" aria-hidden="true"></span>
+      <span class="conn-text" id="conn-text">未連線</span>
+      <span class="conn-sub" id="conn-sub"></span>
+    </button>
+
+    <div class="remat" id="remat" data-state="unknown">
+      <div class="remat-text">
+        <span class="remat-name" id="remat-label">Remat</span>
+        <span class="remat-hint" id="remat-hint">重算部分中間結果，以時間換記憶體</span>
+      </div>
+      <button type="button" role="switch" class="switch" id="remat-switch" aria-checked="false"
+              aria-labelledby="remat-label" aria-describedby="remat-hint" disabled
+              data-hint="重算部分中間結果，以時間換記憶體">
+        <span class="knob" aria-hidden="true"></span>
+      </button>
+      <span class="remat-state" id="remat-state" aria-live="polite">—</span>
+    </div>
+  </header>
+
+  <main class="layout">
+   <div class="col">
+    <!-- 輸入 -->
+    <section class="panel input" aria-labelledby="h-input" id="drop-zone">
+      <div class="panel-head">
+        <h2 id="h-input">輸入</h2>
+        <span class="aside" id="src-desc"></span>
+        <select class="clip-select" id="clip-select" aria-label="片段" hidden></select>
+      </div>
+
+      <div class="viewfinder" id="viewfinder">
+        <canvas id="view" aria-label="輸入畫面，框起來的正方形是送到樹莓派的範圍"></canvas>
+        <div class="vf-empty" id="vf-empty">
+          <p>選一個 CORe50 圖片資料夾、影片檔，或開啟攝影機。</p>
+          <p class="muted">也可以把檔案或資料夾直接拖進這裡。</p>
+        </div>
+        <div class="vf-busy" id="vf-busy" hidden></div>
+        <div class="vf-drop" aria-hidden="true">放開以載入</div>
+      </div>
+
+      <div class="src-bar">
+        <div class="src-buttons">
+          <button type="button" class="btn" id="btn-folder">圖片資料夾</button>
+          <button type="button" class="btn" id="btn-video">影片檔</button>
+          <button type="button" class="btn" id="btn-camera">攝影機</button>
+        </div>
+        <button type="button" class="btn icon" id="btn-play" aria-label="播放" disabled>
+          <svg viewBox="0 0 16 16" aria-hidden="true" class="i-play"><path d="M4 2.5v11l9-5.5z"/></svg>
+          <svg viewBox="0 0 16 16" aria-hidden="true" class="i-pause"><path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg>
+        </button>
+        <input type="file" id="file-folder" webkitdirectory multiple hidden>
+        <input type="file" id="file-video" accept="video/*,image/*" multiple hidden>
+      </div>
+
+      <div class="src-options">
+        <label class="field">
+          <span>正確答案</span>
+          <select id="gt-select"></select>
+        </label>
+        <label class="field">
+          <span>辨識頻率</span>
+          <select id="fps-select">
+            <option value="0">不辨識</option>
+            <option value="1">每秒 1 張</option>
+            <option value="2">每秒 2 張</option>
+            <option value="5" selected>每秒 5 張</option>
+            <option value="10">每秒 10 張</option>
+          </select>
+        </label>
+      </div>
+    </section>
+
+    <!-- 預測 -->
+    <section class="panel predict" id="predict-panel" aria-labelledby="h-predict">
+      <div class="panel-head">
+        <h2 id="h-predict">樹莓派的辨識結果</h2>
+        <span class="aside" id="pred-age"></span>
+      </div>
+      <div class="pred-body">
+        <figure class="sent">
+          <img id="sent-img" alt="最後送到樹莓派的畫面" width="128" height="128" hidden>
+          <div class="sent-empty" id="sent-empty" aria-hidden="true"></div>
+          <figcaption>送出的畫面 <span id="sent-size">128×128</span></figcaption>
+        </figure>
+        <div class="pred-main">
+          <p class="pred-empty" id="pred-empty">播放輸入後，這裡會顯示樹莓派的辨識結果。</p>
+          <div id="pred-top" hidden>
+            <div class="top1">
+              <span class="top1-name" id="top1-name"></span>
+              <span class="top1-code" id="top1-code"></span>
+            </div>
+            <div class="top1-meta">
+              <span class="top1-prob" id="top1-prob"></span>
+              <span class="verdict" id="verdict"></span>
+            </div>
+          </div>
+          <ol class="topk" id="topk"></ol>
+        </div>
+      </div>
+      <dl class="pred-stats">
+        <div title="送出畫面到收到結果"><dt>來回</dt><dd id="st-rtt">—</dd></div>
+        <div title="樹莓派上的推論時間"><dt>推論</dt><dd id="st-infer">—</dd></div>
+        <div><dt>速度</dt><dd id="st-fps">—</dd></div>
+        <div title="最近 30 張有正確答案的畫面"><dt>正確率</dt><dd id="st-acc">—</dd></div>
+      </dl>
+    </section>
+   </div>
+
+   <div class="col">
+    <!-- 記憶體 -->
+    <section class="panel recorder" aria-labelledby="h-mem">
+      <div class="panel-head">
+        <h2 id="h-mem">記憶體使用量</h2>
+        <dl class="readouts">
+          <div><dt>目前</dt><dd><b id="mem-now">—</b> MiB</dd></div>
+          <div><dt>視窗內峰值</dt><dd><b id="mem-peak">—</b> MiB</dd></div>
+          <div><dt>上限</dt><dd><b id="mem-limit">1024</b> MiB</dd></div>
+        </dl>
+        <div class="seg" role="group" aria-label="時間範圍">
+          <button type="button" data-win="60000">1 分</button>
+          <button type="button" data-win="300000" aria-pressed="true">5 分</button>
+          <button type="button" data-win="900000">15 分</button>
+          <button type="button" data-win="0">全部</button>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="mem-chart" role="img" aria-label="記憶體使用量曲線，紅線是上限"></canvas>
+        <div class="tip" id="mem-tip" hidden>
+          <div data-k="time"></div>
+          <dl>
+            <div><dt>記憶體</dt><dd data-k="mem"></dd></div>
+            <div><dt>溫度</dt><dd data-k="temp"></dd></div>
+            <div><dt>時脈</dt><dd data-k="mhz"></dd></div>
+          </dl>
+        </div>
+        <p class="chart-note" id="chart-note" hidden></p>
+      </div>
+    </section>
+
+    <!-- 溫度、時脈、狀態 -->
+    <section class="meters" aria-label="樹莓派狀態">
+      <div class="meter" id="meter-temp">
+        <div class="meter-label">溫度</div>
+        <div class="meter-value"><b id="temp-val">—</b><span>°C</span></div>
+        <canvas class="spark" id="temp-spark" aria-hidden="true"></canvas>
+        <div class="meter-hint">80 °C 開始降頻</div>
+      </div>
+      <div class="meter" id="meter-clock">
+        <div class="meter-label">ARM 時脈</div>
+        <div class="meter-value"><b id="clock-val">—</b><span>MHz</span></div>
+        <canvas class="spark" id="clock-spark" aria-hidden="true"></canvas>
+        <div class="meter-hint" id="clock-hint">閒置時降到 600 MHz 是正常的</div>
+      </div>
+      <div class="meter" id="meter-state">
+        <div class="meter-label">樹莓派狀態</div>
+        <div class="meter-value state"><b id="pi-state">—</b></div>
+        <div class="meter-sub" id="pi-detail"></div>
+        <ul class="flags" id="throttle-flags" aria-label="降頻與電壓"></ul>
+      </div>
+    </section>
+
+    <!-- 學習 -->
+    <section class="panel learn" aria-labelledby="h-learn">
+      <div class="panel-head">
+        <h2 id="h-learn">學習新物件</h2>
+        <span class="aside">從目前的輸入平均擷取畫面，送到樹莓派跑 Learn mode</span>
+      </div>
+      <div class="learn-body">
+        <div class="learn-form">
+          <div class="learn-fields">
+            <label class="field grow">
+              <span>要學的物件</span>
+              <select id="learn-label"></select>
+            </label>
+            <label class="field narrow">
+              <span>張數</span>
+              <input type="number" id="learn-n" min="4" max="300" step="1" value="60" inputmode="numeric">
+            </label>
+          </div>
+          <button type="button" class="btn primary wide" id="learn-btn" disabled>學習這個物件</button>
+          <p class="learn-why" id="learn-why">先連上樹莓派並載入輸入。</p>
+
+          <div class="progress" id="learn-progress" hidden>
+            <div class="progress-head">
+              <span id="lp-phase"></span>
+              <span id="lp-time"></span>
+            </div>
+            <ol class="steps" id="lp-steps" aria-hidden="true"></ol>
+            <div class="progress-foot">
+              <span id="lp-loss"></span>
+              <span id="lp-eta"></span>
+            </div>
+          </div>
+        </div>
+
+        <figure class="mosaic-box" id="mosaic-box" hidden>
+          <canvas class="mosaic" id="mosaic" width="150" height="90" aria-label="這次要學的畫面"></canvas>
+          <figcaption id="mosaic-cap">這次學的畫面</figcaption>
+        </figure>
+
+        <div class="runs">
+          <div class="runs-head">
+            <h3>學習紀錄</h3>
+            <div class="runs-actions">
+              <button type="button" class="btn small" id="export-csv">下載記憶體 CSV</button>
+              <button type="button" class="btn small" id="export-json">下載紀錄 JSON</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th scope="col">#</th><th scope="col">物件</th><th scope="col">Remat</th><th scope="col" class="num">時間</th><th scope="col" class="num">峰值</th><th scope="col">結果</th></tr>
+              </thead>
+              <tbody id="runs-body"></tbody>
+            </table>
+            <p class="runs-empty" id="runs-empty">還沒有紀錄。每次學習的時間和峰值記憶體會列在這裡，方便比較 remat 開和關。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+   </div>
+  </main>
+
+  <footer class="log" id="log">
+    <button type="button" class="log-toggle" id="log-toggle" aria-expanded="false" aria-controls="log-list">
+      <span class="log-count" id="log-count">紀錄</span>
+      <span class="log-last" id="log-last">等待連線</span>
+    </button>
+    <ol class="log-list" id="log-list" hidden></ol>
+  </footer>
+
+  <dialog class="conn-dialog" id="conn-dialog" aria-labelledby="conn-title">
+    <form method="dialog" id="conn-form">
+      <h2 id="conn-title">連線到樹莓派</h2>
+      <label class="field">
+        <span>WebSocket 位址</span>
+        <input type="text" id="conn-url" spellcheck="false" autocomplete="off" placeholder="ws://192.168.0.42:8765">
+      </label>
+      <p class="muted">樹莓派上的 server 預設在 8765 埠。還沒有樹莓派時，可以先在這台電腦跑 <code>client/mock_pi.py</code>，位址填 <code>ws://localhost:8765</code>。</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="conn-disconnect">中斷連線</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="conn-cancel">取消</button>
+        <button type="submit" class="btn primary" id="conn-go" value="connect">連線</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
