@@ -213,6 +213,8 @@ class Server:
         self.mem_peak = 0.0
         self.oom_kills = 0
         self.oom_seen = False
+        self.unit = None  # worker 的 systemd scope 名稱
+        self.unit_seq = 0
 
     # ------------------------------------------------------------------ WebSocket
 
@@ -353,7 +355,9 @@ class Server:
             cmd.append("--no-remat")
         if a.no_cgroup:
             return cmd
-        return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+        self.unit_seq += 1
+        self.unit = f"eai-demo-worker-{os.getpid()}-{self.unit_seq}"
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={self.unit}",
                 "-p", f"MemoryMax={int(a.limit)}M", "-p", "MemorySwapMax=0", *cmd]
 
     async def to_worker(self, msg: dict) -> bool:
@@ -401,10 +405,13 @@ class Server:
     def _find_cgroup(self):
         if self.args.no_cgroup or self.proc is None or self.cgroup is not None:
             return
+        # systemd-run 要先把自己移進新的 scope 才 exec worker；在那之前讀到的是 ssh / 桌面 session 的 cgroup，
+        # 所以只認自己指定的 unit 名稱
         s = read_text(f"/proc/{self.proc.pid}/cgroup")
-        if s and ".scope" in s:
+        if s and s.rstrip().endswith(f"/{self.unit}.scope"):
             self.cgroup = Path("/sys/fs/cgroup" + s.split("::", 1)[1])
             self.oom_kills = self._oom_kill_count() or 0
+            log(f"worker 的 cgroup：{self.cgroup}")
 
     def _oom_kill_count(self) -> int | None:
         if self.cgroup is None:
