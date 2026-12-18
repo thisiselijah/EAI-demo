@@ -21,7 +21,7 @@ server.py：樹莓派端的 WebSocket server，訊息格式照 ../PROTOCOL.md。
   cd ~/EAI-demo
   uv run --project ~/EAI-project --extra remat --with "websockets>=14" python raspberry/server.py \\
       --weights nas-p2_l11_128
-然後在同網路的電腦開 http://<樹莓派 IP>:8000/?ws=ws://<樹莓派 IP>:8765
+這裡只提供 WebSocket；網頁在自己的電腦上開（../client.sh）。
 
 第一次用某個權重時會先建 Rockmate 排程（在 cgroup 外，存進 EAI-project 的 outputs/remat_cache），
 之後直接載入。
@@ -39,6 +39,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
 import time
 from pathlib import Path
@@ -52,8 +53,6 @@ except ImportError as err:  # pragma: no cover
     sys.exit(f"缺少套件（{err.name}）：用 uv run --project ~/EAI-project --extra remat --with \"websockets>=14\" 啟動")
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "client"))
-import serve as static_site  # noqa: E402  client/serve.py
 
 PROTOCOL = 1
 NUM_CLASSES = 50
@@ -104,6 +103,16 @@ def device_name() -> str:
         gb = round(int(m.group(1)) / 2**20)
         model += f"（{gb} GB）"
     return model
+
+
+def lan_ip() -> str | None:
+    """這台樹莓派在區網的 IP（不會真的送封包）"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+    except OSError:
+        return None
 
 
 def decode_image(b64) -> np.ndarray | None:
@@ -600,15 +609,10 @@ def resolve_weights(s: str, project: Path) -> str:
 
 async def main_async(args):
     srv = Server(args)
-    if args.http_port:
-        static_site.start_in_thread(args.http_port, args.host)
     async with serve(srv.handler, args.host, args.port, max_size=16 * 2**20, ping_interval=20, ping_timeout=20):
         log(f"樹莓派 server：{srv.device}，權重 {Path(args.weights).name}，"
             f"{'不限制記憶體' if args.no_cgroup else f'worker 放在 cgroup（MemoryMax={int(args.limit)}M、不准用 swap）'}")
-        log(f"WebSocket：ws://0.0.0.0:{args.port}/")
-        ip = static_site.lan_ip()
-        if args.http_port and ip:
-            log(f"client 網頁：http://{ip}:{args.http_port}/?ws=ws://{ip}:{args.port}")
+        log(f"WebSocket：ws://{lan_ip() or '0.0.0.0'}:{args.port}/（網頁在自己的電腦上開：./client.sh）")
         # 自己接 SIGINT / SIGTERM：在背景啟動時 SIGINT 會被繼承成忽略，Ctrl+C 和 kill 都要能正常收尾
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -631,7 +635,6 @@ def main():
     p.add_argument("--python", default=None, help="跑 worker 的 Python，預設就是跑 server 的這一個")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8765, help="WebSocket 埠")
-    p.add_argument("--http-port", type=int, default=8000, help="同時提供 client 網頁的埠，0 = 不提供")
     p.add_argument("--limit", type=float, default=1024, help="worker 的記憶體上限（MiB），cgroup 的 MemoryMax")
     p.add_argument("--no-cgroup", action="store_true", help="worker 不放進 cgroup（不會被 OOM kill，記憶體可以超過上限）")
     p.add_argument("--remat-off", action="store_true", help="一開始 remat 是關的")
@@ -650,7 +653,7 @@ def main():
     except KeyboardInterrupt:
         pass
     except OSError as err:
-        sys.exit(f"埠被佔用或無法監聽：{err}（換一個 --port / --http-port 試試）")
+        sys.exit(f"埠被佔用或無法監聽：{err}（換一個 --port 試試）")
 
 
 if __name__ == "__main__":
