@@ -4,7 +4,7 @@
 
 | 檔案 | 內容 |
 |---|---|
-| `server.py` | WebSocket server（8765）和 client 網頁（8000）；量記憶體、溫度、時脈；管理 worker。不限制記憶體 |
+| `server.py` | WebSocket server（8765）；量記憶體、溫度、時脈；管理 worker。不限制記憶體。網頁不在這裡，在自己的電腦上用 `../client.sh` 開 |
 | `worker.py` | 模型：辨識和 Learn mode。放在 `systemd-run --user --scope -p MemoryMax=1G -p MemorySwapMax=0` 裡，被 OOM kill 時 server 不受影響 |
 | `state/` | 學過的狀態（可訓練段、optimizer、replay buffer、學過的物件），每次學完更新；不進 git |
 
@@ -20,7 +20,7 @@ uv run --project ~/EAI-project --extra remat --with "websockets>=14" \
     python raspberry/server.py --weights nas-p2_l11_128
 ```
 
-server 會印出網址，在同網路的電腦打開，例如 `http://172.20.10.3:8000/?ws=ws://172.20.10.3:8765`。
+server 會印出 WebSocket 位址，例如 `ws://172.20.10.3:8765/`。網頁在自己的電腦上用 `./client.sh` 開。
 
 - `--weights`：用哪一個權重。可以寫 `~/EAI-project/weights/` 裡的檔名（`.pth` 可省略），也可以寫路徑。目前有 `nas-p2_l11_128`、`nas-p12_l10_128`、`AutoFormer-T_l11_128`。ℓ 和模型名稱從檔案裡讀。
 - 第一次用某個權重時，會先在 cgroup 外建 Rockmate 排程，存到 `~/EAI-project/outputs/remat_cache`（nas-p2 約 1.5 分鐘），之後直接載入。期間 client 顯示「載入中」。
@@ -38,7 +38,7 @@ server 會印出網址，在同網路的電腦打開，例如 `http://172.20.10.
 | `--no-remat` | 不建也不載入 Rockmate，只能 remat 關 |
 | `--reset` | 不載入之前學過的狀態 |
 | `--reserve-mib 64` | 每步預算要扣掉的 Rockmate 常駐記憶體 |
-| `--port`、`--http-port` | WebSocket 埠（8765）、網頁埠（8000，0 是不開網頁） |
+| `--port` | WebSocket 埠（8765） |
 | `--project` | EAI-project 的位置，預設 `~/EAI-project` |
 
 ## 怎麼做的

@@ -30,7 +30,7 @@ uv run --project ~/EAI-project --extra remat --with "websockets>=14" \
     python raspberry/server.py --weights nas-p2_l11_128
 ```
 
-server 也會提供這個網頁。在同網路的電腦開 `http://<樹莓派 IP>:8000/?ws=ws://<樹莓派 IP>:8765`。要用攝影機的話，攝影機只能在 localhost 用，所以改在自己的電腦跑 `python3 client/serve.py`，開 `http://localhost:8000/?ws=ws://<樹莓派 IP>:8765`。也可以開網頁後點右上角的連線狀態改位址（會記住）。
+網頁在自己的電腦上開：`./client.sh`（樹莓派的位址用 `./pi.sh address` 設定），或 `python3 client/serve.py` 後開 `http://localhost:8000/?ws=ws://<樹莓派 IP>:8765`。也可以開網頁後點右上角的連線狀態改位址（會記住）。
 
 ## Demo 流程
 

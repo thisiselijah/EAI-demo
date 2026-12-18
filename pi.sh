@@ -5,7 +5,7 @@
 #   ./pi.sh start --weights nas-p12_l10_128 --reset  # start 後面的參數照傳給 server.py
 #   ./pi.sh stop                                   # 關閉（server 會先叫 worker 收尾）
 #   ./pi.sh restart [server 參數...]
-#   ./pi.sh status                                 # 有沒有在跑、用哪個權重、網址
+#   ./pi.sh status                                 # 有沒有在跑、用哪個權重、WebSocket 位址
 #   ./pi.sh log                                    # 持續看 server 的輸出（Ctrl+C 離開，服務不受影響）
 #   ./pi.sh sync                                   # 把這個 repo 複製到樹莓派（不含 .git 和學過的狀態）
 #   ./pi.sh model                                  # 樹莓派上有哪些模型、各自學過哪些物件、正在用哪一個
@@ -51,7 +51,7 @@ if [ -z "$pid" ]; then
 fi
 args=$(tr '\0' ' ' < /proc/$pid/cmdline | sed -e 's/^[^ ]* raspberry\/server.py *//' -e 's/ *$//')
 echo "服務在跑：pid ${pid}，啟動參數：${args:-（預設）}"
-grep -a "client 網頁：" "$LOG" | tail -1 | sed 's/^.*client 網頁：/網址：/'
+grep -a "WebSocket：" "$LOG" | tail -1 | sed 's/^.*WebSocket：/WebSocket：/'
 grep -av '^\[W' "$LOG" | grep -a "狀態\|就緒\|學完\|OOM\|失敗" | tail -3
 EOF
 }
@@ -75,7 +75,7 @@ for i in $(seq 1 900); do
   sleep 1
   if grep -aq "worker 就緒" $LOG; then
     grep -av '^\[W' $LOG | grep -a "worker 就緒" | tail -1
-    grep -a "client 網頁：" $LOG | tail -1 | sed 's/^.*client 網頁：/網址：/'
+    grep -a "WebSocket：" $LOG | tail -1 | sed 's/^.*WebSocket：/WebSocket：/'
     exit 0
   fi
   if ! pgrep -f "$MATCH" > /dev/null && [ "$i" -gt 5 ]; then
