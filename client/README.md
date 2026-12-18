@@ -22,11 +22,15 @@ uv run client/mock_pi.py --speed 10      # 時間加速 10 倍；uv 會自動裝
 
 **接真的樹莓派**
 
+在樹莓派上啟動 server（細節見 [../raspberry/README.md](../raspberry/README.md)）：
+
 ```bash
-python3 client/serve.py                  # 只用標準函式庫
+cd ~/EAI-demo
+uv run --project ~/EAI-project --extra remat --with "websockets>=14" \
+    python raspberry/server.py --weights nas-p2_l11_128
 ```
 
-開 `http://localhost:8000/?ws=ws://<樹莓派 IP>:8765`，或開網頁後點右上角的連線狀態改位址（會記住）。
+server 也會提供這個網頁。在同網路的電腦開 `http://<樹莓派 IP>:8000/?ws=ws://<樹莓派 IP>:8765`。要用攝影機的話，攝影機只能在 localhost 用，所以改在自己的電腦跑 `python3 client/serve.py`，開 `http://localhost:8000/?ws=ws://<樹莓派 IP>:8765`。也可以開網頁後點右上角的連線狀態改位址（會記住）。
 
 ## Demo 流程
 
