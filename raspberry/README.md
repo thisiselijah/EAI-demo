@@ -10,6 +10,8 @@
 
 ## 啟動
 
+在自己的電腦上用 [../pi.sh](../pi.sh) 最方便：`./pi.sh start`、`./pi.sh stop`、`./pi.sh status`、`./pi.sh log`，改了程式就 `./pi.sh sync` 再 `./pi.sh restart`。它在背景啟動，ssh 斷線也不會停，輸出寫到樹莓派的 `~/eai-demo-server.log`。下面是它實際執行的指令，在樹莓派上手動啟動時用。
+
 樹莓派上 `~/EAI-project` 和 `~/EAI-demo` 並排，借用 EAI-project 的環境（不改它的 `pyproject.toml`）。一定要帶 `--extra remat`，不然 uv 會把 Rockmate 移掉。
 
 ```bash
@@ -23,7 +25,7 @@ server 會印出網址，在同網路的電腦打開，例如 `http://172.20.10.
 - `--weights`：用哪一個權重。可以寫 `~/EAI-project/weights/` 裡的檔名（`.pth` 可省略），也可以寫路徑。目前有 `nas-p2_l11_128`、`nas-p12_l10_128`、`AutoFormer-T_l11_128`。ℓ 和模型名稱從檔案裡讀。
 - 第一次用某個權重時，會先在 cgroup 外建 Rockmate 排程，存到 `~/EAI-project/outputs/remat_cache`（nas-p2 約 1.5 分鐘），之後直接載入。期間 client 顯示「載入中」。
 - 學過的狀態存在 `raspberry/state/<權重檔名>.pt`，不覆蓋原本的 `.pth`。重啟 server 或 OOM 重啟 worker 後會接著用。要從頭開始就加 `--reset`，或刪掉這個檔案。
-- 用 ssh 啟動時，ssh 斷線會把 server 一起結束（user 的 systemd 沒開 linger）。demo 時在樹莓派本機的終端機，或在 `tmux` 裡啟動。
+- 直接在 ssh 裡前景執行的話，ssh 斷線時 server 會跟著結束，所以用 `pi.sh`。worker 的 cgroup 掛在 user 的 systemd 底下；樹莓派的桌面登入讓它一直開著。如果改成不登入桌面，要 `loginctl enable-linger`。
 
 ## 選項
 
