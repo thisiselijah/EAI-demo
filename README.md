@@ -8,6 +8,24 @@ EAI 期末專題（樹莓派上的持續學習）的現場 demo：網頁顯示�
 | [raspberry/](raspberry/) | 部署在樹莓派上，回傳記憶體用量、訓練時間、預測結果 |
 | [PROTOCOL.md](PROTOCOL.md) | client 和樹莓派之間的 WebSocket 訊息格式 |
 
+## 使用方法
+
+```bash
+./pi.sh address
+./pi.sh address 192.168.0.42
+./pi.sh start
+./pi.sh start --weights nas-p12_l10_128
+./pi.sh stop
+./pi.sh restart
+./pi.sh status
+./pi.sh log
+./pi.sh sync
+./pi.sh model
+./pi.sh model nas-p12_l10_128
+./client.sh
+./client.sh --port 9000
+```
+
 不需要樹莓派也能先試：
 
 ```bash
