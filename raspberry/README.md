@@ -20,7 +20,7 @@ uv run --project ~/EAI-project --extra remat --with "websockets>=14" \
     python raspberry/server.py --weights nas-p2_l11_128
 ```
 
-server 會印出 WebSocket 位址，例如 `ws://172.20.10.3:8765/`。網頁在自己的電腦上用 `./client.sh` 開。
+server 會印出 WebSocket 位址，例如 `ws://172.20.10.2:8765/`。網頁在自己的電腦上用 `./client.sh` 開。
 
 - `--weights`：用哪一個權重。可以寫 `~/EAI-project/weights/` 裡的檔名（`.pth` 可省略），也可以寫路徑。目前有 `nas-p2_l11_128`、`nas-p12_l10_128`、`AutoFormer-T_l11_128`。ℓ 和模型名稱從檔案裡讀。
 - 第一次用某個權重時，會先在 cgroup 外建 Rockmate 排程，存到 `~/EAI-project/outputs/remat_cache`（nas-p2 約 1.5 分鐘），之後直接載入。期間 client 顯示「載入中」。
