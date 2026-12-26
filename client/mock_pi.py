@@ -21,9 +21,12 @@ remat 關掉時，預設模擬 cgroup（MemoryMax=1G）把訓練程序 OOM kill�
   pip install "websockets>=14" && python3 client/mock_pi.py
   uv run client/mock_pi.py --speed 10      # 時間加速 10 倍，快速走完整個流程
   uv run client/mock_pi.py --cut 6 --no-cgroup --no-fan
+  uv run client/mock_pi.py --decide unsure      # 自動標記每次都要問；也可以是 new、known
+  uv run client/mock_pi.py --teacher-offline    # Jetson 連不上
+  uv run client/mock_pi.py --no-teacher         # 沒有自動標記的樹莓派
 然後開 http://localhost:8000
 
-樹莓派端可以從這個檔案改起：把 Sim 裡模擬的部分（_learn、predict、_sample 量到的數值）換成真的模型和量測，
+樹莓派端可以從這個檔案改起：把 Sim 裡模擬的部分（_learn、predict、_decide、sampler 量到的數值）換成真的模型和量測，
 訊息收發（handler、broadcast、各個 _on_*）照用。
 """
 
@@ -56,6 +59,10 @@ REPLAY = 300
 BATCH = 64
 EPOCHS = 2
 CATEGORIES = ["插頭轉接器", "手機", "剪刀", "燈泡", "罐子", "眼鏡", "球", "麥克筆", "杯子", "遙控器"]
+# 自動標記：模擬的老師會說的名稱
+NOUNS = [("cup", "杯子"), ("bowl", "碗"), ("bottle", "瓶子"), ("stapler", "釘書機"), ("mouse", "滑鼠"),
+         ("toy car", "玩具車"), ("notebook", "筆記本"), ("keyring", "鑰匙圈"), ("wallet", "錢包")]
+NAME_MAX = 24
 
 
 def label_name(label: int) -> str:
@@ -108,6 +115,15 @@ class Sim:
         self.infer_lock = asyncio.Lock()
         self._bg: set = set()
 
+        # 自動標記
+        self.has_teacher = not args.no_teacher
+        self.online = not args.teacher_offline
+        self.names: dict = {}  # label → 自訂名稱
+        self.pending = None  # 等使用者回答的 proposal：{run, ws, n, seen, label, name, timer}
+        self.seen: dict = {}  # label → 學過的畫面；同一批畫面再來一次就認得
+        self.asked = 0
+        self.last_label = None  # 最近用自動標記學會的，沒有正確答案的畫面就猜它
+
         # 訓練程序（worker）的狀態
         self.alive = True
         self.schedule_loaded = False  # Rockmate 排程已載入（換 process 或切換 remat 後要重新載入）
@@ -133,7 +149,17 @@ class Sim:
             "num_classes": NUM_CLASSES, "input_size": 128, "mem_limit_mib": self.limit,
             "remat": self.remat, "state": self.state, "detail": self.detail,
             "learned": sorted(self.learned),
+            **self.teacher_fields(),
         }
+
+    def teacher_fields(self) -> dict:
+        if not self.has_teacher:
+            return {}
+        return {"teacher": {"online": self.online, "model": "pe-core-s16"},
+                "names": {str(k): v for k, v in sorted(self.names.items())}}
+
+    def name_of(self, label: int) -> str:
+        return self.names.get(label) or label_name(label)
 
     def send_all(self, msg: dict):
         broadcast(self.clients, json.dumps(msg, ensure_ascii=False))
@@ -147,7 +173,8 @@ class Sim:
 
     def set_state(self, state: str, detail: str = ""):
         self.state, self.detail = state, detail
-        self.send_all({"type": "status", "state": state, "detail": detail, "remat": self.remat})
+        self.send_all({"type": "status", "state": state, "detail": detail, "remat": self.remat,
+                       **self.teacher_fields()})
 
     async def handler(self, ws):
         self.clients.add(ws)
@@ -174,11 +201,19 @@ class Sim:
                     await self._on_set_remat(ws, msg)
                 elif kind == "learn":
                     await self._on_learn(ws, msg)
+                elif kind == "identify" and self.has_teacher:
+                    await self._on_identify(ws, msg)
+                elif kind == "confirm" and self.has_teacher:
+                    await self._on_confirm(ws, msg)
+                elif kind == "rename" and self.has_teacher:
+                    await self._on_rename(ws, msg)
                 # 其他 type 忽略（協定規定）
         except ConnectionClosed:
             pass
         finally:
             self.clients.discard(ws)
+            if self.pending and self.pending["ws"] is ws:  # 沒有人可以回答了
+                self._drop_pending()
             log(f"client 離開：{peer}（剩 {len(self.clients)} 個）")
 
     async def _on_set_remat(self, ws, msg):
@@ -201,15 +236,141 @@ class Sim:
         if not isinstance(label, int) or not 0 <= label < NUM_CLASSES:
             await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": f"label 要是 0–{NUM_CLASSES - 1}"})
             return
-        frames = msg.get("frames") or []
-        bad = next((i for i, f in enumerate(frames) if decode_image(f) is None), None)
-        if not frames or bad is not None:
-            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request",
-                                  "message": "沒有畫面" if not frames else f"第 {bad + 1} 張不是 base64 的 PNG／JPEG"})
+        frames = await self._checked_frames(ws, msg)
+        if frames is None:
             return
         size = sum(len(f) for f in frames)
-        log(f"收到 learn {run}：{label_name(label)}，{len(frames)} 張（{msg.get('format')}，{size / 2**20:.1f} MB），remat {'開' if self.remat else '關'}")
-        self.task = asyncio.create_task(self._learn(run, label, len(frames)))
+        log(f"收到 learn {run}：{self.name_of(label)}，{len(frames)} 張（{msg.get('format')}，{size / 2**20:.1f} MB），remat {'開' if self.remat else '關'}")
+        self.task = asyncio.create_task(self._learn(run, label, len(frames), seen=set(frames)))
+
+    async def _checked_frames(self, ws, msg):
+        """learn、identify 的 frames；有問題就回 learn_failed 並回傳 None"""
+        frames = msg.get("frames") or []
+        bad = next((i for i, f in enumerate(frames) if decode_image(f) is None), None)
+        if frames and bad is None:
+            return frames
+        await self.reply(ws, {"type": "learn_failed", "run": msg.get("run"), "reason": "bad_request",
+                              "message": "沒有畫面" if not frames else f"第 {bad + 1} 張不是 base64 的 PNG／JPEG"})
+        return None
+
+    # ------------------------------------------------------------------ 自動標記（老師是模擬的）
+
+    async def _on_identify(self, ws, msg):
+        run = msg.get("run")
+        if self.state != "idle" or (self.task and not self.task.done()) or self.pending:
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "busy",
+                                  "message": "上一個問題還沒回答" if self.pending else "樹莓派正在學習或載入中"})
+            return
+        frames = await self._checked_frames(ws, msg)
+        if frames is None:
+            return
+        self.set_state("identifying", "詢問 Jetson" if self.online else "Jetson 連不上")
+        self.task = asyncio.create_task(self._identify(ws, run, frames))
+
+    async def _identify(self, ws, run, frames):
+        await asyncio.sleep(self.args.teacher_s)
+        p = self._decide(set(frames))
+        proposal = {"type": "proposal", "run": run, **p, "expires_s": self.args.expires}
+        log(f"identify {run}：{p['decision']}{'（直接學）' if p['auto'] else ''}，{p['name'] or '沒有空位'}")
+        await self.reply(ws, proposal)
+        if p["auto"]:
+            await self._learn(run, p["label"], len(frames), name=p["name"], seen=set(frames), auto=True)
+            return
+        if ws in self.clients:
+            self.pending = {"run": run, "ws": ws, "n": len(frames), "seen": set(frames), "label": p["label"], "name": p["name"],
+                            "timer": asyncio.get_running_loop().call_later(self.args.expires, self._expire)}
+        self.set_state("idle")
+
+    def _decide(self, seen: set) -> dict:
+        """真的樹莓派用老師給的特徵比；這裡：看過的畫面是 known，沒看過的輪流是 new（直接學）、unsure"""
+        rng = self.rng
+        noun = NOUNS[sum(map(len, seen)) % len(NOUNS)]
+        match = max(self.seen, key=lambda c: len(self.seen[c] & seen), default=None)
+        if match is not None and len(self.seen[match] & seen) * 2 < len(seen):
+            match = None
+        decision = self.args.decide
+        if decision == "auto":
+            decision = "known" if match is not None else ("new", "unsure")[self.asked % 2]
+            if match is None:
+                self.asked += 1
+        if not self.online or (decision == "known" and not self.learned):
+            decision = "unsure"
+        label = next((c for c in reversed(range(NUM_CLASSES)) if c not in self.learned), None)  # 從後面排，少佔到要手動學的
+        if decision == "new" and label is None:
+            decision = "unsure"
+
+        candidates = []
+        if self.online and self.learned:
+            pool = sorted(self.learned, key=lambda c: (c != match, c not in self.names, rng.random()))[:3]
+            top = {"known": 0.86, "unsure": 0.41, "new": 0.18}[decision]
+            candidates = [{"label": c, "name": self.name_of(c), "sim": round(top - 0.07 * i - rng.uniform(0, 0.03), 2)}
+                          for i, c in enumerate(pool)]
+        others = rng.sample([n for n in NOUNS if n != noun], 4)
+        scores = [0.31, 0.27, 0.12, 0.08, 0.05]
+        names = [{"en": en, "zh": zh, "score": s} for (en, zh), s in zip([noun, *others], scores)] if self.online else []
+        base = noun[1] if self.online else "未命名"
+        used = {self.name_of(c) for c in self.learned}
+        name = next(f"{base} #{k}" for k in range(1, NUM_CLASSES + 2) if f"{base} #{k}" not in used)
+        return {"decision": decision, "auto": decision == "new", "teacher": self.online,
+                "label": label, "name": name if label is not None else None, "candidates": candidates, "names": names}
+
+    def _drop_pending(self):
+        p, self.pending = self.pending, None
+        if p:
+            p["timer"].cancel()
+        return p
+
+    def _expire(self):
+        if self.pending:
+            log(f"identify {self.pending['run']}：沒有人回答，取消")
+            self._drop_pending()
+            self.set_state(self.state, self.detail)
+
+    async def _on_confirm(self, ws, msg):
+        async def refuse(text):
+            await self.reply(ws, {"type": "error", "ref": "confirm", "message": text})
+
+        run = msg.get("run")
+        if not self.pending or self.pending["run"] != run:
+            await refuse("這個問題已經過期")
+            return
+        if msg.get("action") == "cancel":
+            self._drop_pending()
+            self.set_state(self.state, self.detail)
+            return
+        if self.state != "idle" or (self.task and not self.task.done()):
+            await refuse("樹莓派正在學習或載入中")
+            return
+        label, name = msg.get("label"), msg.get("name")
+        name = name.strip() if isinstance(name, str) else ""
+        if len(name) > NAME_MAX:
+            await refuse(f"名稱最多 {NAME_MAX} 個字")
+            return
+        if label is None:
+            label = self.pending["label"]
+            if label is None or label in self.learned:  # 沒有空位，或等待時被別的 client 用掉
+                await refuse("沒有位置可以放新物件")
+                return
+            name = name or self.pending["name"]
+        elif label not in self.learned:
+            await refuse("沒有學過這個物件")
+            return
+        p = self._drop_pending()
+        self.task = asyncio.create_task(self._learn(run, label, p["n"], name=name or None, seen=p["seen"], auto=True))
+
+    async def _on_rename(self, ws, msg):
+        label, name = msg.get("label"), msg.get("name")
+        name = name.strip() if isinstance(name, str) else None
+        if label not in self.learned or name is None or len(name) > NAME_MAX:
+            text = "沒有學過這個物件" if label not in self.learned else f"名稱要是 1–{NAME_MAX} 個字"
+            await self.reply(ws, {"type": "error", "ref": "rename", "message": text})
+            return
+        if name:
+            self.names[label] = name
+        else:
+            self.names.pop(label, None)
+        log(f"{label_name(label)} 改名為 {self.name_of(label)}")
+        self.set_state(self.state, self.detail)
 
     async def _on_frame(self, ws, msg):
         fid = msg.get("id")
@@ -247,7 +408,7 @@ class Sim:
                 top = cands[gt % len(cands)]
                 p1 = rng.uniform(0.35, 0.7)
         else:
-            top = pool[int(time.time() / 3) % len(pool)]
+            top = self.last_label if self.last_label in self.learned else pool[int(time.time() / 3) % len(pool)]
             p1 = rng.uniform(0.3, 0.6)
         others = [c for c in pool if c != top]
         others.sort(key=lambda c: (c // 5 != top // 5, rng.random()))
@@ -255,8 +416,9 @@ class Sim:
         left = 1 - p1
         weights = [0.45, 0.25, 0.17, 0.13][: len(rest)]
         probs = [left * w / sum(weights) * rng.uniform(0.7, 1.0) for w in weights] if rest else []
-        out = [{"label": top, "prob": round(p1, 4)}]
-        out += [{"label": c, "prob": round(min(p, p1 * 0.95), 4)} for c, p in zip(rest, sorted(probs, reverse=True))]
+        named = lambda c: {"name": self.names[c]} if c in self.names else {}  # noqa: E731
+        out = [{"label": top, "prob": round(p1, 4), **named(top)}]
+        out += [{"label": c, "prob": round(min(p, p1 * 0.95), 4), **named(c)} for c, p in zip(rest, sorted(probs, reverse=True))]
         return out
 
     # ------------------------------------------------------------------ Learn mode（模擬）
@@ -315,7 +477,26 @@ class Sim:
         bumps = 0.55 + 0.45 * abs(math.sin(math.pi * p * 4))
         return min(1.0, (0.35 + 0.65 * envelope) * bumps) if p < 0.97 else 0.05
 
-    async def _learn(self, run, label: int, n: int):
+    async def _learn(self, run, label: int, n: int, name: str | None = None, seen=None, auto: bool = False):
+        old_name = self.names.get(label)
+        if name:
+            self.names[label] = name  # 一開始學就送出去，其他 client 才知道在學什麼
+        ok = False
+        try:
+            ok = await self._learn_steps(run, label, n)
+            if ok:
+                self.seen[label] = self.seen.get(label, set()) | (seen or set())
+                if auto:
+                    self.last_label = label
+        finally:
+            if not ok and name and label not in self.learned:  # 沒學成的新物件不留名稱
+                if old_name:
+                    self.names[label] = old_name
+                else:
+                    self.names.pop(label, None)
+                self.set_state(self.state, self.detail)
+
+    async def _learn_steps(self, run, label: int, n: int) -> bool:
         prof = self.prof
         loop = asyncio.get_running_loop()
         t0 = loop.time()
@@ -330,7 +511,7 @@ class Sim:
 
         try:
             self.activity = "learn"
-            self.set_state("learning", f"學習 {label_name(label)}")
+            self.set_state("learning", f"學習 {self.name_of(label)}")
             base = prof.learn_mib if self.learned_once else (prof.idle_mib + prof.learn_mib) / 2
 
             if remat and not self.schedule_loaded:
@@ -371,9 +552,10 @@ class Sim:
             await self._run_for(0.5, lambda p: floor_ - (floor_ - (prof.learn_mib + reserve)) * p)
             self.send_all({"type": "learn_done", "run": run, "label": label, "remat": remat, "train_s": train_s,
                            "encode_s": encode_s, "steps": steps, "peak_mib": round(run_peak, 1), "learned": sorted(self.learned)})
-            log(f"學完 {label_name(label)}：{train_s:.1f} s，峰值 {run_peak:.0f} MiB，remat {'開' if remat else '關'}")
+            log(f"學完 {self.name_of(label)}：{train_s:.1f} s，峰值 {run_peak:.0f} MiB，remat {'開' if remat else '關'}")
             self.activity = "idle"
             self.set_state("idle")
+            return True
         except OomKilled:
             self.run_peak = None
             log(f"OOM：remat 關、記憶體到 {self.limit:.0f} MiB，訓練程序被終止，重啟中")
@@ -389,6 +571,7 @@ class Sim:
             self.send_all({"type": "learn_failed", "run": run, "reason": "error", "message": str(err)})
             self.activity = "idle"
             self.set_state("idle")
+        return False
 
     async def _restart_worker(self):
         """OOM 之後：程序消失 → 重新啟動 → 載入模型和上一次存的 replay buffer"""
@@ -490,6 +673,9 @@ async def main_async(args):
             if ip:
                 log(f"同網路的其他裝置：http://{ip}:{args.http_port}/?ws=ws://{ip}:{args.port}")
         log(f"一開始學過的物件：{', '.join(label_name(c) for c in sorted(sim.learned)) or '沒有'}")
+        if sim.has_teacher:
+            how = {"auto": "看過的畫面認得，沒看過的輪流直接學、詢問"}.get(args.decide, f"一律 {args.decide}")
+            log(f"自動標記：{how if sim.online else 'Jetson 連不上，每次都要自己取名'}")
         log("Ctrl+C 結束")
         await sim.sampler()
 
@@ -507,6 +693,12 @@ def main():
     p.add_argument("--remat-off", action="store_true", help="一開始 remat 是關的")
     p.add_argument("--known", type=parse_known, default=[c * 5 for c in range(10)],
                    help="一開始學過的物件（0–49，逗號分隔），預設每類第 1 個，像 NICv2 的第 0 批")
+    p.add_argument("--decide", choices=["auto", "new", "known", "unsure"], default="auto",
+                   help="自動標記的判斷；auto：看過的畫面是 known，沒看過的輪流是 new、unsure")
+    p.add_argument("--teacher-offline", action="store_true", help="有自動標記，但 Jetson 連不上")
+    p.add_argument("--no-teacher", action="store_true", help="沒有自動標記（hello 沒有 teacher 欄位）")
+    p.add_argument("--teacher-s", type=float, default=1.5, help="老師回答要幾秒（不受 --speed 影響）")
+    p.add_argument("--expires", type=float, default=120, help="詢問幾秒沒回答就取消")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
     try:

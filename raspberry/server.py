@@ -23,6 +23,9 @@ server.py：樹莓派端的 WebSocket server，訊息格式照 ../PROTOCOL.md。
       --weights nas-p2_l11_128
 這裡只提供 WebSocket；網頁在自己的電腦上開（../client.sh）。
 
+自動標記（選用）：加 --teacher http://<Jetson>:8770，把畫面交給 Jetson（../jetson/teacher_server.py）
+拿名稱建議和特徵，再和 objects.py 記的已學物件比，判斷是新的還是學過的。Jetson 連不上時其他功能照常。
+
 第一次用某個權重時會先建 Rockmate 排程（在 cgroup 外，存進 EAI-project 的 outputs/remat_cache），
 之後直接載入。
 """
@@ -32,7 +35,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import binascii
+import http.client
 import io
 import json
 import os
@@ -42,6 +45,8 @@ import signal
 import socket
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 try:
@@ -52,6 +57,8 @@ try:
 except ImportError as err:  # pragma: no cover
     sys.exit(f"缺少套件（{err.name}）：用 uv run --project ~/EAI-project --extra remat --with \"websockets>=14\" 啟動")
 
+from objects import NAME_MAX, Novelty, Registry, clean_name
+
 HERE = Path(__file__).resolve().parent
 
 PROTOCOL = 1
@@ -59,6 +66,22 @@ NUM_CLASSES = 50
 INPUT = 128
 SAMPLE_S = 0.1  # 記憶體取樣間隔
 SEND_EVERY = 3  # 每幾次取樣送一則 telemetry（≈ 0.3 s）
+MAX_FRAMES = 300  # learn、identify 一次最多幾張（client 的上限也是 300）
+MAX_SIDE = 4096  # 解碼前先擋掉太大的影像
+
+# 自動標記
+TEACHER_FRAMES = 8  # 一段畫面平均取幾張給 Jetson（每張約 0.33 s）
+TEACHER_POLL_S = 5.0  # 多久檢查一次 Jetson 在不在
+TEACHER_HEALTH_TIMEOUT_S = 4.0
+TEACHER_LABEL_TIMEOUT_S = 10.0
+TEACHER_RETRY_S = 60.0  # 補算特徵失敗後隔多久再試
+PROPOSAL_EXPIRES_S = 120.0
+# 名稱可以直接用的條件：第 1、2 名的相似度差，和單張投票同意第 1 名的比例。
+# CORe50 的 150 段裡有 66% 符合，其中 97% 名稱是對的（門檻也是看這 150 段選的）
+TRUST_MARGIN = 0.02
+TRUST_AGREE = 0.5
+UNNAMED = "未命名"
+
 CATEGORIES = ["插頭轉接器", "手機", "剪刀", "燈泡", "罐子", "眼鏡", "球", "麥克筆", "杯子", "遙控器"]
 
 
@@ -122,12 +145,44 @@ def decode_image(b64) -> np.ndarray | None:
     try:
         data = base64.b64decode(b64, validate=True)
         with Image.open(io.BytesIO(data)) as im:
+            if max(im.size) > MAX_SIDE:
+                return None
             im = im.convert("RGB")
             if im.size != (INPUT, INPUT):
                 im = im.resize((INPUT, INPUT), Image.BILINEAR)
             return np.asarray(im, dtype=np.uint8)
-    except (binascii.Error, ValueError, OSError):
+    except Exception:  # noqa: BLE001  壞掉的檔案 PIL 會丟各種例外（SyntaxError、struct.error…）
         return None
+
+
+def is_label(v) -> bool:
+    return type(v) is int and 0 <= v < NUM_CLASSES  # bool 也是 int，所以不用 isinstance
+
+
+def is_run(v) -> bool:
+    """run 會原樣送給所有 client：只收數字或短的正常文字"""
+    return v is None or type(v) is int or (isinstance(v, str) and len(v) <= 64 and v.isprintable())
+
+
+def frames_error(frames) -> str | None:
+    if not isinstance(frames, list) or not frames:
+        return "沒有畫面"
+    if len(frames) > MAX_FRAMES:
+        return f"一次最多 {MAX_FRAMES} 張，收到 {len(frames)} 張"
+    return None
+
+
+async def decode_frames(frames: list) -> tuple[list, str | None]:
+    """→ (影像, 錯誤訊息)"""
+    images = await asyncio.to_thread(lambda: [decode_image(f) for f in frames])
+    bad = next((i for i, im in enumerate(images) if im is None), None)
+    return images, None if bad is None else f"第 {bad + 1} 張不是 base64 的 PNG／JPEG"
+
+
+def pick_clip(images: list) -> np.ndarray:
+    """平均取幾張給老師看"""
+    idx = np.unique(np.linspace(0, len(images) - 1, TEACHER_FRAMES).round().astype(int))
+    return np.ascontiguousarray(np.stack([images[i] for i in idx]))
 
 
 def pack(images: list) -> dict:
@@ -191,6 +246,76 @@ class Telemetry:
             await asyncio.sleep(1.0)
 
 
+class TeacherError(Exception):
+    pass
+
+
+class Teacher:
+    """Jetson 上的老師服務。HTTP 用 urllib 在 thread 裡做，不會卡住 WebSocket"""
+
+    def __init__(self, url: str):
+        self.url = url.rstrip("/")
+        self.online = False
+        self.model: str | None = None
+        self.lock = asyncio.Lock()  # Jetson 一次只能做一件事；問到一半不要又去檢查，會誤判成離線
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 區網，不走 proxy
+
+    def info(self) -> dict:
+        return {"online": self.online, "model": self.model}
+
+    def _json(self, path, timeout, data=None, headers=None) -> dict:
+        req = urllib.request.Request(self.url + path, data, headers or {})
+        with self._opener.open(req, timeout=timeout) as f:
+            msg = json.loads(f.read(2**20))
+        if not isinstance(msg, dict):
+            raise ValueError("回覆不是 JSON 物件")
+        return msg
+
+    def _health(self) -> str:
+        model = self._json("/health", TEACHER_HEALTH_TIMEOUT_S)["model"]
+        if not isinstance(model, str) or not model.isprintable():
+            raise ValueError("model 不是文字")
+        return model
+
+    def _label(self, clip: np.ndarray) -> dict:
+        model = self._health()  # 先確認還在，也確認特徵是哪個模型算的
+        r = self._json("/label", TEACHER_LABEL_TIMEOUT_S, clip.tobytes(),
+                       {"X-Shape": ",".join(map(str, clip.shape[:3])), "Content-Type": "application/octet-stream"})
+        e = np.asarray(r["embedding"], np.float32)
+        if e.ndim != 1 or not e.size or not np.isfinite(e).all() or not e.any():
+            raise ValueError("特徵不對")
+        names = [{"en": str(n["en"]), "zh": str(n["zh"]), "score": float(n["score"])} for n in r["names"][:5]]
+        margin, agree = float(r["margin"]), float(r["agree"])
+        if not names or any(clean_name(n["zh"]) is None for n in names) \
+                or not np.isfinite([margin, agree, *(n["score"] for n in names)]).all():
+            raise ValueError("名稱或分數不對")
+        return {"model": model, "embedding": e, "names": names, "margin": margin, "agree": agree}
+
+    async def _call(self, fn, *args):
+        async with self.lock:
+            try:
+                out = await asyncio.wait_for(asyncio.to_thread(fn, *args),
+                                             TEACHER_HEALTH_TIMEOUT_S + TEACHER_LABEL_TIMEOUT_S + 2)
+            except urllib.error.HTTPError as err:  # 連得到，只是這次失敗
+                self.online = fn == self._label
+                raise TeacherError(f"HTTP {err.code}") from err
+            except (OSError, asyncio.TimeoutError, http.client.HTTPException) as err:
+                self.online = False
+                raise TeacherError(str(err) or type(err).__name__) from err
+            except (ValueError, KeyError, TypeError, AttributeError) as err:
+                self.online = self.online and fn == self._label
+                raise TeacherError(f"看不懂回覆：{err!r}") from err
+            self.online = True
+            self.model = out if isinstance(out, str) else out["model"]
+            return out
+
+    async def check(self):
+        return await self._call(self._health)
+
+    async def label(self, clip: np.ndarray) -> dict:
+        return await self._call(self._label, clip)
+
+
 class Server:
     def __init__(self, args):
         self.args = args
@@ -217,6 +342,16 @@ class Server:
         self.run: dict | None = None  # 正在學的這一次
         self._bg: set = set()
 
+        # 自動標記
+        self.teacher = Teacher(args.teacher) if args.teacher else None
+        self.teacher_sent = None  # 上次告訴 client 的 teacher 欄位
+        self.objects = self._open_registry(stem)
+        self.novelty: tuple[str, Novelty | None] | None = None  # (模型, 門檻)
+        self.ident: dict | None = None  # 正在問 Jetson 的這一次
+        self.proposal: dict | None = None  # 等使用者回答的這一次（留著解碼好的畫面）
+        self.filling = False
+        self.fill_after = 0.0
+
         # 記憶體
         self.mem = 0.0
         self.mem_peak = 0.0
@@ -232,10 +367,31 @@ class Server:
             "type": "hello", "protocol": PROTOCOL, "device": self.device, "model": self.model, "cut": self.cut,
             "num_classes": NUM_CLASSES, "input_size": INPUT, "mem_limit_mib": self.args.limit,
             "remat": self.remat, "state": self.state, "detail": self.detail, "learned": self.learned,
+            **self.label_info(),
         }
+
+    def label_info(self) -> dict:
+        """hello、status 的 teacher 和 names；沒有設定 Jetson、也沒有自訂名稱時都省略"""
+        out = {}
+        if self.teacher:
+            out["teacher"] = self.teacher.info()
+        names = dict(self.objects.names)
+        if self.run and self.run["name"]:  # 學習中就先用新名稱顯示；失敗的話下一則 status 會改回來
+            names[self.run["label"]] = self.run["name"]
+        if self.teacher or names:
+            out["names"] = {str(k): v for k, v in sorted(names.items())}
+        return out
+
+    def name_of(self, label: int) -> str:
+        return self.objects.names.get(label) or label_name(label)
 
     def send_all(self, msg: dict):
         broadcast(self.clients, json.dumps(msg, ensure_ascii=False))
+
+    @staticmethod
+    def push(ws, msg: dict):
+        """只送給一個 client，但馬上排進去，和 send_all 的順序不會亂"""
+        broadcast({ws}, json.dumps(msg, ensure_ascii=False))
 
     @staticmethod
     async def reply(ws, msg: dict):
@@ -249,7 +405,7 @@ class Server:
             log(f"狀態 {state}：{detail}")
         self.state, self.detail = state, detail
         self.send_all({"type": "status", "state": state, "detail": detail, "remat": self.remat,
-                       "learned": self.learned, **extra})
+                       "learned": self.learned, **self.label_info(), **extra})
 
     def spawn(self, coro):
         t = asyncio.create_task(coro)
@@ -271,7 +427,13 @@ class Server:
                 except json.JSONDecodeError:
                     await self.reply(ws, {"type": "error", "message": "訊息不是 JSON"})
                     continue
+                if not isinstance(msg, dict):
+                    await self.reply(ws, {"type": "error", "message": "訊息不是 JSON 物件"})
+                    continue
                 kind = msg.get("type")
+                if not is_run(msg.get("run")):
+                    await self.reply(ws, {"type": "error", "message": "run 要是 64 個字以內的文字"})
+                    continue
                 if kind == "ping":
                     await self.reply(ws, {"type": "pong", "ts": msg.get("ts")})
                 elif kind == "frame":
@@ -280,12 +442,22 @@ class Server:
                     await self._on_set_remat(ws, msg)
                 elif kind == "learn":
                     await self._on_learn(ws, msg)
+                elif kind == "identify" and self.teacher:
+                    await self._on_identify(ws, msg)
+                elif kind == "confirm" and self.teacher:
+                    await self._on_confirm(ws, msg)
+                elif kind == "rename" and self.teacher:
+                    await self._on_rename(ws, msg)
         except ConnectionClosed:
             pass
         finally:
             self.clients.discard(ws)
             if self.infer_waiter and self.infer_waiter[0] is ws:
                 self.infer_waiter = (None, self.infer_waiter[1])  # worker 的結果照收，只是不回
+            if self.ident and self.ident["ws"] is ws:
+                self._end_identify()
+            if self.proposal and self.proposal["ws"] is ws:
+                self._take_proposal()
             log(f"client 離開：{peer}（剩 {len(self.clients)} 個）")
 
     async def _on_set_remat(self, ws, msg):
@@ -323,32 +495,291 @@ class Server:
         if self.state != "idle" or self.run is not None or not self.ready:
             await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "busy", "message": "樹莓派正在學習或載入中"})
             return
-        if not isinstance(label, int) or not 0 <= label < NUM_CLASSES:
-            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request",
-                                  "message": f"label 要是 0–{NUM_CLASSES - 1}"})
+        frames = msg.get("frames")
+        why = frames_error(frames) if is_label(label) else f"label 要是 0–{NUM_CLASSES - 1}"
+        if why:
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": why})
             return
-        frames = msg.get("frames") or []
-        t0 = time.monotonic()
-        remat = self.remat
-        # 先佔住，解碼期間不能再開一次
-        self.run = {"run": run, "label": label, "remat": remat, "t0": t0, "peak": self.mem,
-                    "peak_before": self.mem_peak, "encode_s": None}
-        self.set_state("learning", f"學習 {label_name(label)}（解碼 {len(frames)} 張）")
-        images = await asyncio.to_thread(lambda: [decode_image(f) for f in frames])
-        bad = next((i for i, im in enumerate(images) if im is None), None)
-        if not frames or bad is not None:
+        r = self.run = self._new_run(run, label)  # 先佔住，解碼期間不能再開一次
+        self.set_state("learning", f"學習 {r['title']}（解碼 {len(frames)} 張）")
+        images, why = await decode_frames(frames)
+        if self.run is not r:  # 解碼期間 worker 結束了，已經回過 learn_failed
+            return
+        if why:
             self.run = None
             self.set_state("idle")
-            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request",
-                                  "message": "沒有畫面" if not frames else f"第 {bad + 1} 張不是 base64 的 PNG／JPEG"})
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": why})
             return
         size = sum(len(f) for f in frames)
-        log(f"收到 learn {run}：{label_name(label)}，{len(frames)} 張（{size / 2**20:.1f} MB），remat {'開' if remat else '關'}")
-        self.set_state("learning", f"學習 {label_name(label)}")
-        if not await self.to_worker({"op": "learn", "run": run, "label": label, "remat": remat, **pack(images)}):
+        log(f"收到 learn {run}：{r['title']}，{len(frames)} 張（{size / 2**20:.1f} MB）")
+        await self._start_learn(ws, r, images)
+
+    def _new_run(self, run, label: int, name: str | None = None, auto_name: bool = False, emb=None) -> dict:
+        """name、emb 學完才登記；emb 是（老師模型, 特徵），None 表示還要問 Jetson"""
+        return {"run": run, "label": label, "remat": self.remat, "t0": time.monotonic(), "peak": self.mem,
+                "peak_before": self.mem_peak, "encode_s": None, "title": name or self.name_of(label),
+                "name": name, "auto_name": auto_name, "emb": emb, "clip": None}
+
+    async def _start_learn(self, ws, r: dict, images: list):
+        self.run = r
+        if self.teacher and r["emb"] is None:
+            r["clip"] = pick_clip(images)
+        log(f"開始學 {r['title']}（label {r['label']}），remat {'開' if r['remat'] else '關'}")
+        self.set_state("learning", f"學習 {r['title']}")
+        if not await self.to_worker({"op": "learn", "run": r["run"], "label": r["label"], "remat": r["remat"],
+                                     **pack(images)}) and self.run is r:
             self.run = None
             self.set_state("idle")
-            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "error", "message": "訓練程序沒有回應"})
+            await self.reply(ws, {"type": "learn_failed", "run": r["run"], "reason": "error", "message": "訓練程序沒有回應"})
+
+    # ------------------------------------------------------------------ 自動標記
+
+    def _open_registry(self, stem: str) -> Registry:
+        path = HERE / "state" / f"{stem}.objects.npz"
+        try:
+            reg = Registry(path)
+        except Exception as err:  # noqa: BLE001  檔案壞了：留著備查，從空的開始
+            log(f"讀不到 {path}（{err!r}），改名成 .bad")
+            os.replace(path, path.with_name(path.name + ".bad"))
+            reg = Registry(path)
+        if self.args.reset:
+            reg.clear()
+        return reg
+
+    async def poll_teacher(self):
+        """定期檢查 Jetson；連不連得到、模型有變就送 status，連得到時補算還沒有的特徵"""
+        while True:
+            if not self.teacher.lock.locked():
+                try:
+                    await self.teacher.check()
+                except TeacherError as err:
+                    if self.teacher_sent is None or self.teacher_sent["online"]:
+                        log(f"Jetson 連不上（{self.teacher.url}）：{err}")
+                self._teacher_changed()
+                self._fill()
+            await asyncio.sleep(TEACHER_POLL_S)
+
+    def _teacher_changed(self):
+        info = self.teacher.info()
+        if info != self.teacher_sent:
+            if info["online"]:
+                log(f"Jetson 連上了：{info['model']}")
+            self.teacher_sent = info
+            self.set_state(self.state, self.detail)
+
+    def _get_novelty(self, model: str) -> Novelty | None:
+        if self.novelty is None or self.novelty[0] != model:
+            n = Novelty.load(HERE, model)
+            if n is None:
+                log(f"沒有 novelty_{model}.npz，不能判斷新舊，一律問使用者")
+            self.novelty = (model, n)
+        return self.novelty[1]
+
+    def _unique_name(self, base: str) -> str:
+        """base #k，和現在的名稱（自訂的，和學過的物件的預設名稱）都不同"""
+        used = {self.name_of(label) for label in self.learned} | set(self.objects.names.values())
+        base = base.strip()[:NAME_MAX - 4]
+        return next(n for n in (f"{base} #{k}" for k in range(1, 1000)) if n not in used)
+
+    def _free_label(self) -> int | None:
+        """從後面找，比較不會撞到手動學 CORe50 用的 label"""
+        return next((n for n in reversed(range(NUM_CLASSES)) if n not in self.learned), None)
+
+    async def _on_identify(self, ws, msg):
+        run, frames = msg.get("run"), msg.get("frames")
+        if self.state != "idle" or not self.ready or self.run or self.ident or self.proposal:
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "busy",
+                                  "message": "上一個物件還沒回答" if self.proposal else "樹莓派正在學習或載入中"})
+            return
+        why = frames_error(frames)
+        if why:
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": why})
+            return
+        job = self.ident = {"ws": ws, "run": run}
+        self.set_state("identifying", "正在看這是什麼")
+        # 另外開 task：handler 要繼續收訊息，才會知道 client 斷線
+        self.spawn(self._identify(job, frames))
+
+    def _end_identify(self, reason: str | None = None, message: str = ""):
+        """結束正在問 Jetson 的這一次；_identify 醒來後看到 self.ident 換了就會放棄"""
+        job, self.ident = self.ident, None
+        if reason:
+            self.push(job["ws"], {"type": "learn_failed", "run": job["run"], "reason": reason, "message": message})
+        if self.state == "identifying":
+            self.set_state("idle")
+
+    async def _identify(self, job: dict, frames: list):
+        try:
+            images, why = await decode_frames(frames)
+            if self.ident is not job:
+                return
+            if why:
+                self._end_identify("bad_request", why)
+                return
+            seen = None
+            if self.teacher.online:
+                try:
+                    seen = await self.teacher.label(pick_clip(images))
+                except TeacherError as err:
+                    log(f"Jetson 沒有回答：{err}")
+                self._teacher_changed()
+                if self.ident is not job:
+                    return
+            await self._propose(job, images, seen)
+        except Exception as err:  # noqa: BLE001  不管出什麼錯，都不能卡在 identifying
+            log(f"identify 失敗：{err!r}")
+            if self.ident is job:
+                self._end_identify("error", f"{type(err).__name__}: {err}")
+
+    async def _propose(self, job: dict, images: list, seen: dict | None):
+        decision, sims, emb, base, trusted = "unsure", [], None, UNNAMED, False
+        if seen:
+            emb = (seen["model"], seen["embedding"])
+            decision, sims = self.objects.match(*emb, self._get_novelty(seen["model"]), self.learned)
+            base = seen["names"][0]["zh"]
+            trusted = seen["margin"] >= TRUST_MARGIN and seen["agree"] >= TRUST_AGREE
+        label = self._free_label()
+        name = None if label is None else self._unique_name(base)
+        auto = decision == "new" and trusted and label is not None
+        msg = {
+            "type": "proposal", "run": job["run"], "decision": decision, "auto": auto, "teacher": seen is not None,
+            "label": label, "name": name,
+            "candidates": [{"label": n, "name": self.name_of(n), "sim": round(s, 3)} for n, s in sims[:3]],
+            "names": seen["names"] if seen else [], "expires_s": PROPOSAL_EXPIRES_S,
+        }
+        log(f"identify {job['run']}：{decision}" + (f"，最像 {self.name_of(sims[0][0])}（{sims[0][1]:.2f}）" if sims else "")
+            + (f"，{base} margin {seen['margin']:.3f} agree {seen['agree']:.2f}" if seen else "，沒有老師")
+            + ("，直接學" if auto else "，等使用者回答"))
+        if auto:
+            r = self._new_run(job["run"], label, name, emb=emb)
+            self.ident = None
+            self.push(job["ws"], msg)
+            await self._start_learn(job["ws"], r, images)
+            return
+        self.proposal = {**job, "images": images, "emb": emb, "label": label, "name": name, "base": base}
+        self.proposal["timer"] = asyncio.get_running_loop().call_later(PROPOSAL_EXPIRES_S, self._expire)
+        self.push(job["ws"], msg)
+        self._end_identify()
+
+    def _take_proposal(self) -> dict:
+        p, self.proposal = self.proposal, None
+        p["timer"].cancel()
+        return p
+
+    def _expire(self):
+        log(f"identify {self._take_proposal()['run']}：{PROPOSAL_EXPIRES_S:.0f} 秒沒有回答，取消")
+
+    async def _on_confirm(self, ws, msg):
+        run, action, label = msg.get("run"), msg.get("action"), msg.get("label")
+
+        async def refuse(text):
+            await self.reply(ws, {"type": "error", "ref": "confirm", "message": text})
+
+        if self.ident and self.ident["ws"] is ws and self.ident["run"] == run and action == "cancel":
+            self._end_identify()  # 還在問 Jetson 就取消
+            return
+        if not self.proposal or self.proposal["ws"] is not ws or self.proposal["run"] != run:
+            await refuse("這次的詢問已經過期或不存在")
+            return
+        p = self._take_proposal()  # 不管結果如何都算回答過了，不會佔著下一次 identify
+        if action == "cancel":
+            self.set_state(self.state, self.detail)
+            return
+        name = msg.get("name")
+        if isinstance(name, str) and not name.strip():
+            name = None  # 空白當成省略
+        if action != "learn":
+            await refuse("action 要是 learn 或 cancel")
+            return
+        if name is not None and clean_name(name) is None:
+            await refuse(f"名稱要是 1–{NAME_MAX} 個字")
+            return
+        name = clean_name(name)
+        if label is not None and not (is_label(label) and (label in self.learned or label == p["label"])):
+            await refuse("label 要是學過的物件")
+            return
+        if self.state != "idle" or not self.ready or self.run:
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "busy", "message": "樹莓派正在學習或載入中"})
+            return
+        auto_name = False
+        if label is None or label not in self.learned:
+            # 等回答的期間可能有人手動學了別的，位置和名稱要重新確認
+            label = p["label"] if p["label"] not in self.learned else self._free_label()
+            if label is None:
+                await refuse(f"{NUM_CLASSES} 個位置都用完了，只能選學過的物件")
+                return
+            if name is None or name == p["name"]:
+                name = self._unique_name(p["base"])
+                auto_name = p["emb"] is None  # Jetson 回來後換成老師建議的名稱
+        await self._start_learn(ws, self._new_run(run, label, name, auto_name, p["emb"]), p["images"])
+
+    async def _on_rename(self, ws, msg):
+        label, name = msg.get("label"), msg.get("name")
+        why = None
+        if not is_label(label) or label not in self.learned:
+            why = "只能改學過的物件的名稱"
+        elif not isinstance(name, str) or (name.strip() and clean_name(name) is None):
+            why = f"名稱要是 1–{NAME_MAX} 個字"
+        else:
+            try:
+                self.objects.set_name(label, clean_name(name))
+            except OSError as err:
+                log(f"名稱沒有存檔：{err}")  # 這次還是有效，下次存檔會一起寫
+        if why:
+            await self.reply(ws, {"type": "error", "ref": "rename", "message": why})
+            return
+        log(f"label {label} 改名為 {self.name_of(label)}")
+        self.set_state(self.state, self.detail)
+
+    def _remember(self, r: dict):
+        """學完才登記名稱和特徵；還沒有特徵的先把畫面存起來，交給 _fill"""
+        try:
+            if r["name"] is not None:
+                self.objects.set_name(r["label"], r["name"], r["auto_name"])
+            if r["emb"] is not None:
+                self.objects.add_clip(r["label"], *r["emb"])
+            elif r["clip"] is not None:
+                self.objects.queue(r["label"], r["clip"])
+                self._fill(now=True)
+        except Exception as err:  # noqa: BLE001  磁碟滿了之類的，學習本身是成功的
+            log(f"名稱或特徵沒有存檔：{err!r}")
+
+    def _fill(self, now: bool = False):
+        """把存著的畫面送給 Jetson 算特徵；一次只有一個 task 在做，失敗後過一陣子再試"""
+        if self.teacher.online and not self.filling and (now or time.monotonic() >= self.fill_after) \
+                and self.objects.pending():
+            self.filling = True
+            self.spawn(self._fill_pending())
+
+    async def _fill_pending(self):
+        try:
+            while waiting := self.objects.pending():
+                label, path = waiting[0]
+                try:
+                    clip = np.load(path)
+                    if clip.ndim != 4 or clip.dtype != np.uint8:
+                        raise ValueError(f"形狀 {clip.shape}")
+                except (OSError, ValueError, EOFError) as err:
+                    log(f"{path.name} 讀不到，丟掉：{err}")
+                    path.unlink(missing_ok=True)
+                    continue
+                seen = await self.teacher.label(clip)
+                if not path.exists():  # 等的時候這個 label 被清掉了
+                    continue
+                self.objects.add_clip(label, seen["model"], seen["embedding"])
+                path.unlink(missing_ok=True)
+                old = self.name_of(label)
+                if label in self.objects.auto:
+                    self.objects.set_name(label, self._unique_name(seen["names"][0]["zh"]))
+                    self.set_state(self.state, self.detail)
+                log(f"補上 {old} 的特徵" + (f"，改名為 {self.name_of(label)}" if self.name_of(label) != old else ""))
+        except Exception as err:  # noqa: BLE001
+            log(f"補算特徵失敗，{TEACHER_RETRY_S:.0f} 秒後再試：{err}")
+            # 連不上的話，連回來時馬上重試；連得到卻失敗的才要隔一陣子
+            self.fill_after = time.monotonic() + (TEACHER_RETRY_S if self.teacher.online else 0)
+        finally:
+            self.filling = False
+            self._teacher_changed()
 
     # ------------------------------------------------------------------ worker
 
@@ -446,6 +877,12 @@ class Server:
             self.ready = True
             self.crashes.clear()
             self.learned = msg.get("learned", [])
+            try:
+                gone = self.objects.keep_only(self.learned)
+                if gone:
+                    log(f"worker 沒學過 {gone}，丟掉它們的名稱和特徵")
+            except OSError as err:
+                log(f"名稱和特徵沒有存檔：{err}")
             self.remat_ok = bool(msg.get("remat_ok"))
             if msg.get("remat_error"):
                 self.remat_error = msg["remat_error"]
@@ -464,7 +901,9 @@ class Server:
                 if "error" in msg:
                     out["skipped"] = "error"
                 else:
-                    out.update(topk=msg["topk"], infer_ms=msg["infer_ms"])
+                    names = self.objects.names
+                    out.update(topk=[{**t, "name": names[t["label"]]} if t["label"] in names else t for t in msg["topk"]],
+                               infer_ms=msg["infer_ms"])
                 self.spawn(self.reply(waiter[0], out))
         elif ev == "progress" and self.run:
             r = self.run
@@ -482,10 +921,11 @@ class Server:
             peak = self.run_peak(r)
             train_s = round(time.monotonic() - r["t0"], 2)
             self.learned = msg.get("learned", self.learned)
+            self._remember(r)
             self.send_all({"type": "learn_done", "run": r["run"], "label": r["label"], "remat": r["remat"],
                            "train_s": train_s, "encode_s": r["encode_s"] or msg.get("encode_s"),
                            "steps": msg.get("steps"), "peak_mib": round(peak, 1), "learned": self.learned})
-            log(f"學完 {label_name(r['label'])}：{train_s:.1f} s，峰值 {peak:.0f} MiB，remat {'開' if r['remat'] else '關'}")
+            log(f"學完 {r['title']}：{train_s:.1f} s，峰值 {peak:.0f} MiB，remat {'開' if r['remat'] else '關'}")
             self.set_state("idle")
         elif ev == "learn_failed" and self.run:
             r, self.run = self.run, None
@@ -517,6 +957,8 @@ class Server:
             self.infer_waiter = None
             if ws is not None:
                 await self.reply(ws, {"type": "prediction", "id": fid, "skipped": "busy"})
+        if self.ident:
+            self._end_identify("error", "訓練程序重新啟動中，請再試一次")
         if self.run:
             r, self.run = self.run, None
             limit = self.args.limit
@@ -525,7 +967,7 @@ class Server:
                            "elapsed_s": round(time.monotonic() - r["t0"], 2), "peak_mib": round(peak, 1),
                            "message": f"記憶體超過 {limit:.0f} MiB，訓練程序被系統終止（OOM）" if oom
                            else f"訓練程序意外結束（{why}）"})
-            log(f"學習失敗：{label_name(r['label'])}，{why}，峰值 {peak:.0f} MiB")
+            log(f"學習失敗：{r['title']}，{why}，峰值 {peak:.0f} MiB")
         now = time.monotonic()
         self.crashes = [t for t in self.crashes if now - t < 120] + [now]
         if len(self.crashes) > 3:
@@ -620,6 +1062,9 @@ async def main_async(args):
             loop.add_signal_handler(sig, stop.set)
         srv.spawn(srv.tele.poll_vcgencmd())
         srv.spawn(srv.boot())
+        if srv.teacher:
+            log(f"自動標記：Jetson 在 {srv.teacher.url}")
+            srv.spawn(srv.poll_teacher())
         sampler = srv.spawn(srv.sampler())
         await stop.wait()
         log("結束中")
@@ -639,10 +1084,14 @@ def main():
     p.add_argument("--no-cgroup", action="store_true", help="worker 不放進 cgroup（不會被 OOM kill，記憶體可以超過上限）")
     p.add_argument("--remat-off", action="store_true", help="一開始 remat 是關的")
     p.add_argument("--no-remat", action="store_true", help="不建、不載入 Rockmate 排程（只能 remat 關）")
-    p.add_argument("--reset", action="store_true", help="不載入之前學過的狀態，從原本的 .pth 開始")
+    p.add_argument("--reset", action="store_true", help="不載入之前學過的狀態，從原本的 .pth 開始；名稱和特徵也清掉")
+    p.add_argument("--teacher", default=None, metavar="URL",
+                   help="Jetson 老師服務的位址，例如 http://172.20.10.3:8770；不給就沒有自動標記")
     p.add_argument("--reserve-mib", type=float, default=64, help="從每步預算扣掉的 Rockmate 常駐記憶體（MiB）")
     p.add_argument("--solver", default="rotor", choices=["rotor", "rockmate"], help="Rockmate 求解器")
     args = p.parse_args()
+    if args.teacher and not re.fullmatch(r"https?://[^/\s]+/?", args.teacher):
+        p.error("--teacher 要像 http://172.20.10.3:8770")
     args.project = str(Path(args.project).expanduser().resolve())
     args.weights = resolve_weights(args.weights, Path(args.project))
     args.python = args.python or sys.executable

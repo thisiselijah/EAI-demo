@@ -6,11 +6,32 @@ EAI 期末專題（樹莓派上的持續學習）的現場 demo：網頁顯示�
 |---|---|
 | [client/](client/) | 網頁 client：輸入、辨識結果、記憶體曲線（1 GiB 上限）、溫度和時脈、remat 開關、學習新物件 |
 | [raspberry/](raspberry/) | 部署在樹莓派上，回傳記憶體用量、訓練時間、預測結果 |
+| [jetson/](jetson/) | 部署在 Jetson 上，替新物件取名、判斷是不是學過的 |
 | [PROTOCOL.md](PROTOCOL.md) | client 和樹莓派之間的 WebSocket 訊息格式 |
 
 ## 使用方法
 
+一次開關全部：
+
 ```bash
+./demo.sh start
+./demo.sh status
+./demo.sh stop
+./demo.sh restart
+```
+
+只開關其中一個：
+
+```bash
+./jetson.sh address 172.20.10.3
+./jetson.sh start
+./jetson.sh stop
+./jetson.sh restart
+./jetson.sh status
+./jetson.sh log
+./jetson.sh sync
+./pi.sh teacher 172.20.10.3
+./pi.sh teacher off
 ./pi.sh address
 ./pi.sh address 192.168.0.42
 ./pi.sh start

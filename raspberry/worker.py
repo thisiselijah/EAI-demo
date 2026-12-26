@@ -23,6 +23,10 @@ batch 64、2 epochs、SGD momentum 0.9、FP16 buffer 1500 筆、新舊不合併�
 每步固定 64 筆（最後一批從這次的資料再隨機補滿），Rockmate 排程是依這個形狀求的；
 buffer 有 300 筆以上時是 (60 + 300) / 64 → 6 批 × 2 epochs = 12 步。
 
+logits 蒸餾（--distill ALPHA，DER++ 的做法，0 = 關閉）：每次學完，替剛寫進 buffer 的 latent 存下模型當時的
+logits（FP16，還沒學過的類別是 NaN）；之後 loss = 交叉熵 + ALPHA × MSE（現在的 logits, 存下的 logits），
+MSE 只算 replay 的樣本和不是 NaN 的欄位（NaN 的欄位當作誤差 0，固定除以 50 類）。loss 在模型外面算，Rockmate 排程不受影響。
+
 remat：Rockmate 排程由 `--prepare`（server 啟動時在 cgroup 外先跑一次）建好存進快取，
 worker 啟動時從快取載入；切換 remat 只換訓練時用哪個 forward，參數和 optimizer 共用。
 
@@ -74,6 +78,32 @@ def rss_mib() -> float:
     return 0.0
 
 
+def logit_buffer(capacity, shape, dtype, seed):
+    """src.cl.ReservoirBuffer 多存一份 logits（FP16，NaN = 沒有）；抽樣和取代的規則、亂數都沿用原本的"""
+    import torch
+    from src.cl import ReservoirBuffer
+
+    class LogitBuffer(ReservoirBuffer):
+        def __init__(self):
+            super().__init__(capacity, shape, dtype=dtype, seed=seed)
+            self.logits = torch.full((capacity, NUM_CLASSES), float("nan"), dtype=torch.float16)
+
+        def add(self, z, y):
+            """回傳寫到哪些位置，這些位置的 logits 先清成 NaN"""
+            super().add(z, -1 - torch.arange(len(y)))  # 先用負數記是第幾筆，才知道 reservoir 寫了哪些位置
+            slots = (self.y[:self.size] < 0).nonzero().flatten()
+            self.y[slots] = y[-1 - self.y[slots]]
+            self.logits[slots] = float("nan")
+            return slots
+
+        def sample(self, n):
+            n = min(n, self.size)
+            idx = torch.tensor(self.rng.sample(range(self.size), n), dtype=torch.long)
+            return self.z[idx], self.y[idx], self.logits[idx]
+
+    return LogitBuffer()
+
+
 class Worker:
     def __init__(self, args):
         import torch
@@ -86,7 +116,7 @@ class Worker:
         project = Path(args.project).resolve()
         sys.path.insert(0, str(project))
         sys.path.insert(0, str(project / "autoformer_cl"))
-        from src.cl import LearnConfig, ReservoirBuffer
+        from src.cl import LearnConfig
         from src.nas import Genome
         from vit_subnet import Plastic, SubnetViT
 
@@ -108,7 +138,7 @@ class Worker:
                                    weight_decay=self.cfg.weight_decay)
         self.tokens = net.pos_embed.shape[1]
         self.dim = net.config["embed_dim"]
-        self.buffer = ReservoirBuffer(self.cfg.buffer, (self.tokens, self.dim), dtype=torch.float16, seed=args.seed)
+        self.buffer = logit_buffer(self.cfg.buffer, (self.tokens, self.dim), torch.float16, args.seed)
         self.gen = torch.Generator().manual_seed(args.seed)
         self.learned: set[int] = set()
         self.rk_model = None
@@ -168,6 +198,8 @@ class Worker:
         b = st["buffer"]
         self.buffer.z.copy_(b["z"])
         self.buffer.y.copy_(b["y"])
+        if "logits" in b:  # 舊的狀態檔沒有這一欄，留著 NaN（這些樣本只算交叉熵）
+            self.buffer.logits.copy_(b["logits"])
         self.buffer.size, self.buffer.seen = b["size"], b["seen"]
         self.buffer.rng.setstate(b["rng"])
         self.gen.set_state(st["gen"])
@@ -185,8 +217,8 @@ class Worker:
             "version": STATE_VERSION, "weights": self.weights_id, "learned": sorted(self.learned),
             "params": {k: p for k, p in self.net.named_parameters() if p.requires_grad},
             "opt": self.opt.state_dict(),
-            "buffer": {"z": self.buffer.z, "y": self.buffer.y, "size": self.buffer.size,
-                       "seen": self.buffer.seen, "rng": self.buffer.rng.getstate()},
+            "buffer": {"z": self.buffer.z, "y": self.buffer.y, "logits": self.buffer.logits,
+                       "size": self.buffer.size, "seen": self.buffer.seen, "rng": self.buffer.rng.getstate()},
             "gen": self.gen.get_state(),
         }, tmp)
         os.replace(tmp, path)
@@ -241,7 +273,8 @@ class Worker:
         encode_s = time.time() - t0
 
         # 新的 + buffer 抽的舊 latent（FP16，不合併，每個 mini-batch 才組）
-        parts = [(z_new, y_new)]
+        alpha = self.args.distill
+        parts = [(z_new, y_new, None)]
         if len(self.buffer):
             parts.append(self.buffer.sample(self.cfg.replay))
         sizes = [len(p[1]) for p in parts]
@@ -254,6 +287,7 @@ class Worker:
         emit({"ev": "progress", "phase": "train", "step": 0, "steps": steps})
         zb = torch.empty((bs, self.tokens, self.dim))
         yb = torch.empty(bs, dtype=torch.long)
+        tb = torch.empty(bs, NUM_CLASSES)  # 蒸餾的目標，新樣本整列是 NaN
         step = 0
         for _ in range(self.cfg.epochs):
             perm = torch.randperm(n, generator=self.gen)
@@ -263,27 +297,49 @@ class Worker:
             for i in range(per_epoch):
                 idx = perm[i * bs:(i + 1) * bs]
                 s0 = 0
-                for (zp, yp), sz in zip(parts, sizes):
+                tb.fill_(float("nan"))
+                for (zp, yp, tp), sz in zip(parts, sizes):
                     sel = (idx >= s0) & (idx < s0 + sz)
                     zb[sel] = zp[idx[sel] - s0].float()
                     yb[sel] = yp[idx[sel] - s0]
+                    if tp is not None:
+                        tb[sel] = tp[idx[sel] - s0].float()
                     s0 += sz
-                loss = F.cross_entropy(model(zb), yb)
+                out = model(zb)
+                loss = F.cross_entropy(out, yb)
+                has = ~torch.isnan(tb)
+                if alpha > 0 and has.any():
+                    # 除以固定的 NUM_CLASSES 而不是學過的類別數：不然剛開始只有一兩類時，每個 logit 的梯度太大，會發散
+                    rows = int(has.any(1).sum())
+                    loss = loss + alpha * F.mse_loss(out[has], tb[has], reduction="sum") / (rows * NUM_CLASSES)
                 self.opt.zero_grad(set_to_none=False)
                 loss.backward()
                 self.opt.step()
                 step += 1
                 emit({"ev": "progress", "phase": "train", "step": step, "steps": steps, "loss": round(float(loss), 4)})
-        del zb, yb, parts
+        del zb, yb, tb, parts, out, loss
 
-        self.buffer.add(z_new, y_new)
+        slots = self.buffer.add(z_new, y_new)
         self.learned.add(label)
         self.net.eval()
         del z_new
+        if alpha > 0:
+            self.store_logits(slots)
         gc.collect()
         self.save_state()
         emit({"ev": "learn_done", "label": label, "remat": remat, "encode_s": round(encode_s, 2),
               "steps": steps, "learned": sorted(self.learned), "buffer": len(self.buffer)})
+
+    def store_logits(self, slots):
+        """把模型現在對 buffer 這些位置的 logits 存起來，還沒學過的類別存 NaN"""
+        torch = self.torch
+        unseen = torch.ones(NUM_CLASSES, dtype=torch.bool)
+        unseen[sorted(self.learned)] = False
+        with torch.no_grad():
+            for s in slots.split(16):
+                out = self.net.forward_plastic(self.buffer.z[s].float(), self.cut)
+                out[:, unseen] = float("nan")
+                self.buffer.logits[s] = out.half()
 
     # ------------------------------------------------------------------ 主迴圈
 
@@ -291,7 +347,7 @@ class Worker:
         emit({"ev": "ready", "model": self.meta["name"], "cut": self.cut, "supernet": self.meta["supernet"],
               "learned": sorted(self.learned), "remat_ok": self.rk_model is not None, "remat_error": self.remat_error,
               "budget_mib": self.budget_mib, "rss_mib": round(rss_mib(), 1),
-              "buffer": len(self.buffer)})
+              "buffer": len(self.buffer), "distill": self.args.distill})
 
     def serve(self):
         for line in sys.stdin:
@@ -326,6 +382,8 @@ def main():
     p.add_argument("--total-gib", type=float, default=1.0, help="整個 process 的記憶體預算")
     p.add_argument("--reserve-mib", type=float, default=64, help="Rockmate 本身的常駐記憶體（REPORT.md §8）")
     p.add_argument("--no-remat", action="store_true", help="不載入 Rockmate")
+    p.add_argument("--distill", type=float, default=0.3, metavar="ALPHA",
+                   help="logits 蒸餾的權重，0 = 關閉；太大（3 以上）會學不進新物件")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--prepare", action="store_true", help="只建 Rockmate 排程快取就結束（在 cgroup 外跑）")

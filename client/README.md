@@ -42,6 +42,21 @@ uv run --project ~/EAI-project --extra remat --with "websockets>=14" \
 
 影片檔和攝影機也可以用。影片會跳到平均分布的時間點擷取；攝影機會連續擷取約 6 秒，請在鏡頭前慢慢轉動物體，並自己選要學的物件。
 
+## 自動標記
+
+樹莓派有接 Jetson 老師時（`hello` 有 `teacher` 欄位），輸入下方會多一個「這是什麼？」。把物件放到鏡頭前按一下，不用選類別：
+
+| 判斷 | 接下來 |
+|---|---|
+| 沒看過，而且有把握 | 自己取名、直接開始學 |
+| 學過 | 顯示「這是 杯子 #1」，可以再學一次，或說它是別的物件 |
+| 不確定 | 問是哪一個學過的物件，或是新的；名稱可以改，也可以點 Jetson 建議的名稱。沒回答會自動取消 |
+| Jetson 連不上 | 一樣可以學，自己取名 |
+
+學過的物件用「幫物件改名」改名。原本的手動學習收在「自己選類別」裡。樹莓派沒有老師時不會出現這些，用法和以前一樣。
+
+用自動標記學會的物件會放在空的位置，不一定是 CORe50 檔名裡的編號，所以學完後「正確答案」會自動改成實際的位置（攝影機除外）。
+
 ## 畫面上有什麼
 
 | 區塊 | 內容 |
@@ -63,6 +78,10 @@ uv run --project ~/EAI-project --extra remat --with "websockets>=14" \
 | `--no-fan` | 沒有風扇：學習時升到 80 °C 以上並降頻 |
 | `--remat-off` | 一開始 remat 是關的 |
 | `--known 0,5,10` | 一開始學過的物件，預設每類第 1 個 |
+| `--decide unsure` | 自動標記一律判斷成 `new`、`known` 或 `unsure`；預設 `auto`：看過的畫面認得，沒看過的輪流直接學、詢問 |
+| `--teacher-offline` | Jetson 連不上 |
+| `--no-teacher` | 沒有自動標記，和以前一樣 |
+| `--teacher-s 3`、`--expires 20` | 老師回答要幾秒、詢問幾秒後取消 |
 | `--port`、`--http-port` | WebSocket 埠（8765）、網頁埠（8000，0 是不開網頁） |
 
 ## 檔案
@@ -76,7 +95,9 @@ uv run --project ~/EAI-project --extra remat --with "websockets>=14" \
 | `js/framepump.js` | 送畫面辨識，一次只有一張在路上，樹莓派慢時不會塞車 |
 | `js/charts.js` | 記憶體曲線和小曲線（canvas，不用外部函式庫） |
 | `js/learn.js` | Learn mode 的流程、進度、紀錄表 |
-| `js/core50.js` | 物件編號和名稱，和 EAI-project `src/core50.py` 一致 |
+| `js/identify.js` | 自動標記的流程和詢問的面板 |
+| `js/rename.js` | 改名的對話框 |
+| `js/core50.js` | 物件編號和名稱，和 EAI-project `src/core50.py` 一致；自訂名稱也在這裡 |
 | `serve.py` | 提供網頁的小 server |
 | `mock_pi.py` | 模擬樹莓派，也是樹莓派端的參考實作 |
 | `fonts/` | B612 字型（SIL OFL 1.1），數字等寬、投影時好讀 |

@@ -11,7 +11,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CONF="$HERE/.pi-address"
-PI="${PI:-$( [ -s "$CONF" ] && head -1 "$CONF" || echo caatlab@172.20.10.3 )}"
+PI="${PI:-$( [ -s "$CONF" ] && head -1 "$CONF" || echo caatlab@172.20.10.2 )}"
 HOST="${PI#*@}"
 WS_PORT=8765
 PORT=8000

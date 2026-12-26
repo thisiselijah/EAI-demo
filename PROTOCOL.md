@@ -97,6 +97,7 @@ client                                   樹莓派
 | `state` | 意思 | client 的反應 |
 |---|---|---|
 | `idle` | 可以辨識、可以學習 | 正常送 frame |
+| `identifying` | 自動標記：正在問 Jetson（見「自動標記」） | 同 `learning` |
 | `learning` | 正在 Learn mode | 暫停送 frame、鎖住 remat 開關和學習按鈕 |
 | `loading` | 載入模型或 remat 排程、OOM 後重啟訓練程序 | 同上 |
 | `error` | 無法運作 | 顯示 `detail` |
@@ -234,3 +235,80 @@ remat 關掉時，ℓ = 9、6 的 Learn mode 都會超過 1 GiB（EAI-project `R
 - 時間：client 用自己收到訊息的時間畫曲線，不用 `t`。離線的樹莓派沒有 RTC，時鐘可能差很多。
 - 辨識和學習都會用滿 CPU，學習中收到 `frame` 請回 `skipped`，不要排隊。
 - 同時可以有多個 client（例如操作用的筆電和投影的螢幕）：`telemetry`、`status`、`learn_*` 送給所有人，`prediction`、`pong`、`error` 只回給發出請求的那個。
+
+## 自動標記（v1 的擴充，要有 Jetson 老師）
+
+使用者只要把物件放到鏡頭前按一下，不用選類別。樹莓派把其中幾張畫面交給 Jetson（`jetson/teacher_server.py`），
+拿回名稱建議和特徵，再和已學物件的特徵比，判斷是新的還是學過的。
+樹莓派端不支援時 `hello` 沒有 `teacher` 欄位，client 就不顯示這個功能。
+
+```
+client                                   樹莓派                          Jetson
+  │ ── identify {run, frames} ───────────▶ │ ── POST /label（8 張）──────▶ │
+  │                                         │ ◀─── 名稱、特徵 ──────────── │
+  │ ◀── proposal {decision, auto: true} ── │   新物件而且有把握：直接開始學
+  │ ◀── learn_progress … learn_done ────── │
+  │                                         │
+  │ ◀── proposal {auto: false} ─────────── │   沒把握或學過的：等使用者
+  │ ── confirm {run, action, …} ──────────▶ │
+```
+
+### `hello`、`status` 多兩個欄位
+
+```json
+{"teacher": {"online": true, "model": "pe-core-s16"}, "names": {"3": "杯子 #1", "7": "未命名 #1"}}
+```
+
+- `teacher`：`online` 是現在連不連得到 Jetson（樹莓派定期檢查，改變時送 `status`）。沒有設定 Jetson 時整個欄位省略。
+- `names`：自訂名稱，key 是 label 的字串。沒列出的 label 用 CORe50 的名稱。`status` 裡每次都給完整的一份，省略就是沒變。
+- `prediction.topk` 裡有自訂名稱的 label 會附 `name`。
+
+### `identify`（client → 樹莓派）
+
+```json
+{"type": "identify", "run": "r4", "format": "png", "frames": ["<base64>", "…"]}
+```
+
+`frames` 和 `learn` 一樣，60 張。之後要學的話就用這一批，不用重送。
+樹莓派不是 `idle` 或上一個 `proposal` 還沒回答時，回 `learn_failed`（`reason: "busy"`）。
+處理期間 `status` 是 `identifying`，client 的反應和 `learning` 相同。
+
+### `proposal`（樹莓派 → 發起的那個 client）
+
+```json
+{
+  "type": "proposal", "run": "r4", "decision": "unsure", "auto": false, "teacher": true,
+  "label": 7, "name": "杯子 #2",
+  "candidates": [{"label": 3, "name": "杯子 #1", "sim": 0.41}],
+  "names": [{"en": "cup", "zh": "杯子", "score": 0.31}, {"en": "bowl", "zh": "碗", "score": 0.27}],
+  "expires_s": 120
+}
+```
+
+- `decision`：`new`（沒看過）、`known`（學過，就是 `candidates[0]`）、`unsure`（可能是 `candidates[0]`，也可能是新的）。
+- `auto`：`true` 表示已經直接開始學，後面會有 `learn_progress`，不用回 `confirm`。只有 `new` 會是 `true`。
+- `label`、`name`：當成新物件時會用的位置和名稱。50 個位置都用完時 `label` 是 `null`，只能併進舊的。
+- `candidates`：最像的已學物件，最多 3 個，由像到不像，可以是空的。
+- `names`：老師建議的名稱，最多 5 個。`teacher` 是 `false`（Jetson 連不上）時是空的，`decision` 一定是 `unsure`。
+- 等待回答時 `status` 回到 `idle`，可以照常辨識。過了 `expires_s` 秒沒回答就取消。
+
+### `confirm`（client → 樹莓派）
+
+```json
+{"type": "confirm", "run": "r4", "action": "learn", "label": null, "name": "我的杯子"}
+```
+
+- `action`：`learn` 或 `cancel`。
+- `label`：`null` 是新物件（用 `proposal.label`）；給已學物件的 label 就是再學一次那個物件。
+- `name`：可以省略。新物件省略時用 `proposal.name`，已學物件省略時名稱不變。
+- `learn` 之後走一般的 `learn_progress` → `learn_done`／`learn_failed`，`run` 相同。`cancel` 回 `status`。
+- 過期或 `run` 不對時回 `error`（`ref: "confirm"`）。
+
+### `rename`（client → 樹莓派）
+
+```json
+{"type": "rename", "label": 7, "name": "我的杯子"}
+```
+
+成功就送 `status`（帶新的 `names`）。`name` 去掉頭尾空白後 1–24 個字；空字串表示改回預設名稱。
+`label` 必須是學過的，否則回 `error`（`ref: "rename"`）。

@@ -1,0 +1,91 @@
+# 老師模型的詞彙表：一行一個英文名稱[TAB]中文。改完要重跑 export_teacher.py。
+plug adapter	轉接插頭
+mobile phone	手機
+scissors	剪刀
+light bulb	燈泡
+soda can	飲料罐
+eyeglasses	眼鏡
+ball	球
+marker pen	麥克筆
+cup	杯子
+remote control	遙控器
+water bottle	水瓶
+wine glass	酒杯
+bowl	碗
+plate	盤子
+spoon	湯匙
+fork	叉子
+kitchen knife	菜刀
+chopsticks	筷子
+teapot	茶壺
+frying pan	平底鍋
+banana	香蕉
+apple	蘋果
+orange	橘子
+bread	麵包
+egg	蛋
+book	書
+notebook	筆記本
+pencil	鉛筆
+eraser	橡皮擦
+ruler	尺
+stapler	釘書機
+tape dispenser	膠帶台
+calculator	計算機
+envelope	信封
+computer mouse	滑鼠
+keyboard	鍵盤
+laptop	筆電
+headphones	耳機
+earbuds case	耳機盒
+charger cable	充電線
+USB flash drive	隨身碟
+power bank	行動電源
+camera	相機
+wristwatch	手錶
+alarm clock	鬧鐘
+game controller	遊戲手把
+circuit board	電路板
+battery	電池
+flashlight	手電筒
+screwdriver	螺絲起子
+hammer	鎚子
+wrench	扳手
+pliers	鉗子
+padlock	掛鎖
+key	鑰匙
+wallet	錢包
+handbag	手提包
+backpack	背包
+umbrella	雨傘
+hat	帽子
+glove	手套
+shoe	鞋子
+sock	襪子
+sunglasses	太陽眼鏡
+toothbrush	牙刷
+toothpaste	牙膏
+comb	梳子
+soap	肥皂
+towel	毛巾
+tissue pack	面紙
+medicine bottle	藥瓶
+face mask	口罩
+lipstick	口紅
+candle	蠟燭
+lighter	打火機
+vase	花瓶
+potted plant	盆栽
+picture frame	相框
+teddy bear	泰迪熊
+toy car	玩具車
+building block toy	積木
+rubik's cube	魔術方塊
+playing cards	撲克牌
+dice	骰子
+coin	硬幣
+credit card	信用卡
+plastic bag	塑膠袋
+cardboard box	紙箱
+sponge	海綿
+spray bottle	噴霧瓶

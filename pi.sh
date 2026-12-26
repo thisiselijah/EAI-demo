@@ -12,9 +12,12 @@
 #   ./pi.sh model nas-p12_l10_128 [server 參數...]   # 換成這個模型（重啟服務）
 #   ./pi.sh address                                # 目前連哪一台樹莓派
 #   ./pi.sh address 192.168.0.42                   # 改連這台（存在 .pi-address，client.sh 也用）；可以寫 user@host
+#   ./pi.sh teacher                                # 自動標記用哪一台 Jetson
+#   ./pi.sh teacher 172.20.10.3                    # 用這台（存在 .jetson-address，jetson.sh 也用），下次 start 生效
+#   ./pi.sh teacher off                            # 不用 Jetson（關掉自動標記）
 #
 # 環境變數：
-#   PI          ssh 目標，會蓋過 .pi-address；都沒有時是 caatlab@172.20.10.3
+#   PI          ssh 目標，會蓋過 .pi-address；都沒有時是 caatlab@172.20.10.2
 #   PI_DEMO     樹莓派上 EAI-demo 的位置，預設 ~/EAI-demo
 #   PI_PROJECT  樹莓派上 EAI-project 的位置，預設 ~/EAI-project
 #
@@ -24,7 +27,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CONF="$HERE/.pi-address"
-DEFAULT_PI="caatlab@172.20.10.3"
+JETSON_CONF="$HERE/.jetson-address"
+TEACHER_PORT=8770
+DEFAULT_PI="caatlab@172.20.10.2"
 if [ -n "${PI:-}" ]; then
   PI_FROM="環境變數 PI"
 elif [ -s "$CONF" ]; then
@@ -40,7 +45,15 @@ MATCH='^[^ ]*python[0-9.]* raspberry/server\.py'
 
 remote() { ssh -o ConnectTimeout=8 "$PI" "$@"; }
 
-usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+# .jetson-address 裡的 Jetson 服務位址；沒有設定就是空的
+teacher_url() {
+  local j
+  [ -s "$JETSON_CONF" ] || return 0
+  j="$(head -1 "$JETSON_CONF")"
+  echo "http://${j#*@}:${TEACHER_PORT}"
+}
 
 cmd_status() {
   remote "MATCH='$MATCH' LOG=$LOG bash -s" <<'EOF'
@@ -57,8 +70,13 @@ EOF
 }
 
 cmd_start() {
-  local args="" a
-  for a in "$@"; do args+=" $(printf '%q' "$a")"; done
+  local args="" a url given=0
+  for a in "$@"; do
+    args+=" $(printf '%q' "$a")"
+    case "$a" in --teacher|--teacher=*) given=1 ;; esac
+  done
+  url="$(teacher_url)"
+  if [ -n "$url" ] && [ "$given" = 0 ]; then args+=" --teacher $(printf '%q' "$url")"; fi
   remote "MATCH='$MATCH' LOG=$LOG DEMO=$PI_DEMO PROJECT=$PI_PROJECT ARGS='$args' bash -s" <<'EOF'
 set -e
 export PATH="$HOME/.local/bin:$PATH"
@@ -122,6 +140,7 @@ cmd_log() { remote "tail -n 40 -f $LOG" | grep --line-buffered -av '^\[W'; }
 cmd_sync() {
   local dest="${PI_DEMO#\~/}"  # rsync 的遠端路徑本來就從 home 算起
   rsync -a --exclude .git --exclude __pycache__ --exclude .DS_Store --exclude 'raspberry/state' \
+    --exclude 'jetson/models' \
     "$HERE/" "${PI}:${dest}/"
   echo "已同步到 ${PI}:${PI_DEMO}（正在跑的服務要 restart 才會用到新的程式）"
 }
@@ -188,6 +207,30 @@ cmd_address() {
   fi
 }
 
+cmd_teacher() {
+  local url
+  if [ $# -gt 0 ]; then
+    if [ "$1" = off ]; then
+      rm -f "$JETSON_CONF"
+      echo "已關掉自動標記（restart 後生效）"
+      return
+    fi
+    "$HERE/jetson.sh" address "$1"
+    echo "樹莓派的服務要 restart 才會用到"
+  fi
+  url="$(teacher_url)"
+  if [ -z "$url" ]; then
+    echo "沒有設定 Jetson，自動標記是關的（./pi.sh teacher <Jetson 的 IP> 打開）"
+    return
+  fi
+  echo "老師服務：${url}"
+  if curl -fsS -m 5 "${url}/health" 2>/dev/null; then
+    echo "  ← 連得上"
+  else
+    echo "注意：現在連不上（用 ./jetson.sh status 看）；樹莓派會定期重試"
+  fi
+}
+
 case "${1:-}" in
   start)   shift; cmd_start "$@" ;;
   stop)    cmd_stop ;;
@@ -197,6 +240,7 @@ case "${1:-}" in
   sync)    cmd_sync ;;
   model)   shift; cmd_model "$@" ;;
   address) shift; cmd_address "$@" ;;
+  teacher) shift; cmd_teacher "$@" ;;
   -h|--help|help) usage ;;
   *) usage 1 ;;
 esac

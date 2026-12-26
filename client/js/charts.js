@@ -208,7 +208,7 @@ export class MemoryChart {
           ctx.beginPath();
           ctx.rect(x0, 0, Math.max(0, x1 - x0), h);
           ctx.clip();
-          const title = `學習 ${r.label !== null && r.label !== undefined ? labelName(r.label) : ""}`;
+          const title = `學習 ${r.label !== null && r.label !== undefined ? labelName(r.label, r.name) : ""}`;
           const sub = r.remat === false ? "remat 關" : r.remat === true ? "remat 開" : "";
           ctx.textAlign = "left";
           ctx.textBaseline = "top";
