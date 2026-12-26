@@ -1,11 +1,14 @@
 // Learn mode：擷取畫面、送出 learn、顯示進度，並記錄每次的時間和峰值記憶體（比較 remat 開和關）
 
-import { labelName, objectCode } from "./core50.js";
+import { customName, labelName, objectCode } from "./core50.js";
 import { fmt, fmtSeconds } from "./format.js";
 import { drawTile } from "./charts.js";
 
 const DEFAULT_STEPS = 12;
-const ACTIVE = new Set(["capturing", "sending", "running"]);
+const ACTIVE = new Set(["capturing", "sending", "identifying", "confirming", "running"]);
+const runName = (r) => labelName(r.label, r.name);
+
+export const newRunId = () => `r${Date.now().toString(36)}`;
 
 export class Learner {
   /**
@@ -26,6 +29,7 @@ export class Learner {
     this.onChange = onChange;
     this.runs = [];
     this.active = null;
+    this.draft = null; // 自動標記中、還沒決定要不要學的那一次；真的開始學才列進 runs
     this.shown = null; // 進度區顯示的那一次（學完後保留到下一次開始）
     this._tileGeom = null;
   }
@@ -35,36 +39,15 @@ export class Learner {
   }
 
   get capturing() {
-    return this.active?.status === "capturing" || this.active?.status === "sending";
+    return this.busy && this.active.status !== "running";
   }
 
   /** 擷取 n 張並送出 learn */
   async start({ source, label, n, remat, size }) {
     if (this.busy) return;
-    const run = this._newRun({ id: `r${Date.now().toString(36)}`, label, remat, own: true });
-    run.n = n;
-    run.status = "capturing";
-    this.active = run;
-    this.shown = run;
-    this._setupMosaic(n);
-    this.render();
-
-    let frames;
-    try {
-      frames = await source.sample(n, size, { format: "jpeg", quality: 0.92, preferOriginal: true }, (i, total, d, w, h) => {
-        run.captured = i + 1;
-        this._tile(i, d, w, h);
-        if (i % 4 === 0 || i === total - 1) this.renderProgress();
-      });
-    } catch (err) {
-      this._fail(run, "failed", `擷取畫面失敗：${err?.message ?? err}`);
-      return;
-    }
-    if (!frames.length) {
-      this._fail(run, "failed", "沒有擷取到畫面");
-      return;
-    }
-    run.n = frames.length;
+    const run = this._newRun({ id: newRunId(), label, remat, own: true });
+    const frames = await this.capture(run, source, n, size);
+    if (!frames) return;
     const payload = {
       type: "learn",
       run: run.id,
@@ -84,6 +67,74 @@ export class Learner {
     this.render();
   }
 
+  /** 從輸入擷取 n 張，邊擷取邊更新進度和縮圖；失敗時標記這次失敗、回傳 null */
+  async capture(run, source, n, size) {
+    run.n = n;
+    run.status = "capturing";
+    this.active = run;
+    this.shown = run;
+    this._setupMosaic(n);
+    this.render();
+    let frames;
+    try {
+      frames = await source.sample(n, size, { format: "jpeg", quality: 0.92, preferOriginal: true }, (i, total, d, w, h) => {
+        run.captured = i + 1;
+        this._tile(i, d, w, h);
+        if (i % 4 === 0 || i === total - 1) this.renderProgress();
+      });
+    } catch (err) {
+      this._fail(run, "failed", `擷取畫面失敗：${err?.message ?? err}`);
+      return null;
+    }
+    if (!frames.length) {
+      this._fail(run, "failed", "沒有擷取到畫面");
+      return null;
+    }
+    run.n = frames.length;
+    return frames;
+  }
+
+  // ---------------------------------------------------------------- 自動標記用（identify.js）
+
+  /** 開一次還不知道是什麼物件的紀錄，先不列進紀錄表 */
+  beginDraft(remat) {
+    this.draft = this._makeRun({ id: newRunId(), label: null, remat, own: true });
+    return this.draft;
+  }
+
+  /** 確定要學了：編號、列進紀錄表 */
+  commitDraft(run) {
+    if (run.seq === null) {
+      run.seq = this.runs.length + 1;
+      run.start = Date.now();
+      run.end = null;
+      this.runs.push(run);
+    }
+    run.status = "running";
+    this.active = run;
+    this.shown = run;
+    this.render();
+  }
+
+  /** 不學了：收起進度。draft 留著，萬一樹莓派還是開始學，才對得上 run */
+  dropDraft(run) {
+    run.status = "dropped";
+    if (this.active === run) this.active = null;
+    if (this.shown === run) this.shown = null;
+    this.render();
+  }
+
+  /** 樹莓派的自訂名稱變了 */
+  onNames() {
+    for (const r of this.runs) this._settleName(r);
+    this.render();
+  }
+
+  /** 學完、而且樹莓派的 names 已經有這個名稱，之後就跟著 names（改名後舊紀錄也會更新） */
+  _settleName(r) {
+    if (r.name && r.status === "done" && customName(r.label)) r.name = null;
+  }
+
   // ---------------------------------------------------------------- 樹莓派的訊息
 
   onStatus(m) {
@@ -101,9 +152,16 @@ export class Learner {
       r.start = Date.now() - (Number.isFinite(m.elapsed_s) ? m.elapsed_s * 1000 : 0);
       this.active = r;
       this.shown = r;
-      this.log(`樹莓派開始學習${r.label !== null ? ` ${labelName(r.label)}` : ""}（由另一個 client 發起）`);
+      this.log(`樹莓派開始學習${r.label !== null ? ` ${runName(r)}` : ""}（由另一個 client 發起）`);
     }
-    if (r.status === "capturing" || r.status === "sending") r.status = "running";
+    if (r.status === "done" || r.status === "oom") return; // 已經結束，晚到的進度不算
+    this.active = r; // 斷線時以為沒學成、其實還在學的，也接回來
+    if (r.status !== "running") {
+      r.status = "running";
+      r.message = "";
+      r.end = null;
+      this.shown = r;
+    }
     if (typeof m.remat === "boolean") r.remat = m.remat;
     if (Number.isInteger(m.label)) r.label = m.label;
     const phase = m.phase === "encode" ? "encode" : "train";
@@ -139,8 +197,9 @@ export class Learner {
     r.step = r.steps;
     r.peak = Number.isFinite(m.peak_mib) ? m.peak_mib : this._peakFromSamples(r);
     if (this.active === r) this.active = null;
+    this._settleName(r);
     const over = this._over(r);
-    this.log(`學會了 ${labelName(r.label)}：${fmtSeconds(r.trainS)}，峰值 ${fmt(r.peak)} MiB（remat ${r.remat ? "開" : "關"}）${over ? `，超過上限 ${fmt(this.getLimit())} MiB` : ""}`,
+    this.log(`學會了 ${runName(r)}：${fmtSeconds(r.trainS)}，峰值 ${fmt(r.peak)} MiB（remat ${r.remat ? "開" : "關"}）${over ? `，超過上限 ${fmt(this.getLimit())} MiB` : ""}`,
       over ? "warn" : "info");
     this.render();
     return r;
@@ -181,16 +240,21 @@ export class Learner {
 
   // ---------------------------------------------------------------- 內部
 
-  _newRun({ id, label, remat, own }) {
-    const r = {
-      id, seq: this.runs.length + 1, label, remat, own,
+  _newRun(o) {
+    const r = this._makeRun(o);
+    r.seq = this.runs.length + 1;
+    this.runs.push(r);
+    return r;
+  }
+
+  _makeRun({ id, label, remat, own }) {
+    return {
+      id, seq: null, label, name: null, remat, own,
       n: null, captured: 0, status: "running", phase: null,
       step: 0, steps: DEFAULT_STEPS, encodeDone: 0, encodeTotal: null,
       elapsed: null, elapsedAt: null, trainStartAt: null, stepAt: null,
       loss: null, start: null, end: null, trainS: null, encodeS: null, peak: null, message: "",
     };
-    this.runs.push(r);
-    return r;
   }
 
   _adopt(m) {
@@ -201,6 +265,8 @@ export class Learner {
 
   _find(id) {
     if (id === undefined || id === null) return this.active;
+    const d = this.draft;
+    if (d && d.id === id && d.seq === null) this.commitDraft(d); // 樹莓派已經在學了
     return this.runs.find((r) => r.id === id) ?? null;
   }
 
@@ -210,7 +276,7 @@ export class Learner {
     r.end = Date.now();
     if (r.start === null) r.start = r.end;
     if (this.active === r) this.active = null;
-    this.log(`${r.label !== null ? `${labelName(r.label)}：` : ""}${message}`, status === "oom" ? "error" : "warn");
+    this.log(`${r.label !== null ? `${runName(r)}：` : ""}${message}`, status === "oom" ? "error" : "warn");
     this.render();
   }
 
@@ -277,11 +343,15 @@ export class Learner {
     const r = this.shown;
     const el = this.els;
     el.progress.hidden = !r;
-    if (!r) return;
+    if (!r) {
+      el.mosaicBox.hidden = true;
+      return;
+    }
     el.panel.dataset.remat = String(r.remat !== false);
     el.mosaicBox.hidden = !r.own;
     if (r.own && r.n) {
-      el.mosaicCap.textContent = r.status === "capturing" ? `擷取中 ${r.captured} / ${r.n}` : `這次學的 ${r.n} 張`;
+      el.mosaicCap.textContent = r.status === "capturing" ? `擷取中 ${r.captured} / ${r.n}`
+        : r.seq === null ? `擷取的 ${r.n} 張` : `這次學的 ${r.n} 張`;
     }
 
     // 進度格：擷取、編碼、各訓練步
@@ -317,7 +387,7 @@ export class Learner {
       ol.children[i].dataset.s = s;
     });
 
-    const name = r.label !== null && r.label !== undefined ? labelName(r.label) : "物件";
+    const name = r.label !== null && r.label !== undefined ? runName(r) : "物件";
     let phase = "";
     switch (r.status) {
       case "capturing":
@@ -325,6 +395,15 @@ export class Learner {
         break;
       case "sending":
         phase = performance.now() - (r.sentAt ?? 0) > 20000 ? "樹莓派一直沒有回應，請看樹莓派端的 log" : `送出 ${r.n} 張，等待樹莓派開始`;
+        break;
+      case "identifying":
+        phase = "正在看這是什麼";
+        break;
+      case "asking":
+        phase = "等你回答這是什麼";
+        break;
+      case "confirming":
+        phase = "等待樹莓派開始";
         break;
       case "running":
         phase = r.phase === "encode"
@@ -367,7 +446,8 @@ export class Learner {
       return c;
     };
     const obj = document.createElement("span");
-    obj.textContent = r.label !== null && r.label !== undefined ? labelName(r.label) : "—";
+    obj.className = "run-obj";
+    obj.textContent = r.label !== null && r.label !== undefined ? runName(r) : "—";
     if (r.label !== null && r.label !== undefined) {
       const s = document.createElement("small");
       s.textContent = objectCode(r.label);
@@ -415,7 +495,7 @@ export class Learner {
   exportRuns() {
     return this.runs.map((r) => ({
       seq: r.seq, run: r.id, label: r.label, object: r.label !== null ? objectCode(r.label) : null,
-      name: r.label !== null ? labelName(r.label) : null, remat: r.remat, frames: r.n, status: r.status,
+      name: r.label !== null ? runName(r) : null, remat: r.remat, frames: r.n, status: r.status,
       started_at: r.start ? new Date(r.start).toISOString() : null,
       ended_at: r.end ? new Date(r.end).toISOString() : null,
       train_s: r.trainS, encode_s: r.encodeS, steps: r.steps, peak_mib: r.peak, message: r.message || null,

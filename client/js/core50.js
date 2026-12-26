@@ -8,9 +8,31 @@ export const CATEGORIES = [
   "眼鏡", "球", "麥克筆", "杯子", "遙控器",
 ];
 
-/** 標籤 → 「剪刀 #2」；樹莓派有給 name 就用它的 */
+// 自訂名稱（樹莓派 hello、status 的 names），整頁共用一份
+let customNames = new Map();
+
+/** names 物件（key 是 label 的字串）→ 換掉整份；有變才回傳 true */
+export function setCustomNames(names) {
+  const next = new Map();
+  for (const [k, v] of Object.entries(names ?? {})) {
+    if (/^\d+$/.test(k) && typeof v === "string" && v.trim()) next.set(Number(k), v);
+  }
+  const same = next.size === customNames.size && [...next].every(([k, v]) => customNames.get(k) === v);
+  customNames = next;
+  return !same;
+}
+
+export function customName(label) {
+  return customNames.get(label) ?? null;
+}
+
+/** 標籤 → 「剪刀 #2」；依序用：樹莓派這次給的 name、自訂名稱、CORe50 的名稱 */
 export function labelName(label, piName) {
-  if (piName) return piName;
+  return piName || customNames.get(label) || defaultName(label);
+}
+
+/** CORe50 的名稱，不管有沒有改過名 */
+export function defaultName(label) {
   if (!Number.isInteger(label) || label < 0) return "未知";
   const cat = CATEGORIES[Math.floor(label / 5)];
   return cat ? `${cat} #${(label % 5) + 1}` : `類別 ${label}`;
@@ -60,11 +82,11 @@ export function fillLabelSelect(select, { emptyText = null, learned = null } = {
     o.textContent = emptyText;
     select.append(o);
   }
-  CATEGORIES.forEach((cat, c) => {
+  const group = (title, labels) => {
+    if (!labels.length) return;
     const g = document.createElement("optgroup");
-    g.label = cat;
-    for (let i = 0; i < 5; i++) {
-      const label = c * 5 + i;
+    g.label = title;
+    for (const label of labels) {
       const o = document.createElement("option");
       o.value = String(label);
       const mark = learned && learned.has(label) ? "（已學過）" : "";
@@ -72,6 +94,11 @@ export function fillLabelSelect(select, { emptyText = null, learned = null } = {
       g.append(o);
     }
     select.append(g);
+  };
+  // 自己取名的不一定屬於那個位置原本的類別，另外放一組
+  group("自訂名稱", [...customNames.keys()].filter((l) => l < NUM_CLASSES).sort((a, b) => a - b));
+  CATEGORIES.forEach((cat, c) => {
+    group(cat, [0, 1, 2, 3, 4].map((i) => c * 5 + i).filter((l) => !customNames.has(l)));
   });
   select.value = keep;
 }

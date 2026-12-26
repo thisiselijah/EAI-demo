@@ -86,6 +86,7 @@ export function groupImageFiles(entries) {
 export class SequenceSource {
   constructor(group, fps = 20) {
     this.kind = "sequence";
+    this.group = group; // 換片段再換回來時，還記得自動標記的結果（group.taught）
     this.name = group.name;
     this.gt = group.label;
     this.session = group.session;

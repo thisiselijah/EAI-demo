@@ -6,11 +6,13 @@ import {
   centerSquare, filesFromDrop, filesFromInput, groupImageFiles,
 } from "./sources.js";
 import { MemoryChart, Sparkline } from "./charts.js";
-import { fillLabelSelect, labelName, objectCode } from "./core50.js";
+import { customName, defaultName, fillLabelSelect, labelName, objectCode, setCustomNames } from "./core50.js";
 import { decodeThrottled, download, fmt, stamp, store } from "./format.js";
 import { FramePump } from "./framepump.js";
+import { IDENTIFY_FRAMES, Identifier } from "./identify.js";
 import { Learner } from "./learn.js";
 import { EventLog } from "./log.js";
+import { Renamer } from "./rename.js";
 
 const $ = (id) => document.getElementById(id);
 const PROTOCOL = 1;
@@ -33,6 +35,8 @@ const app = {
   limit: 1024,
   inputSize: 128,
   learned: new Set(),
+  taught: new Map(), // CORe50 檔名的物件編號 → 自動標記後實際學在哪個 label
+  teacher: null, // {online, model}；null 是樹莓派沒有自動標記
   samples: [], // {t, mem, memPeak, temp, mhz, cpu, throttled}
   lastTelemetryAt: -Infinity,
   source: null,
@@ -44,7 +48,7 @@ const app = {
 };
 
 const num = (v) => (typeof v === "number" ? v : v === null || v === undefined || v === "" ? NaN : Number(v));
-const piBusy = () => app.piState === "learning" || app.piState === "loading";
+const piBusy = () => ["learning", "loading", "identifying"].includes(app.piState);
 
 // ------------------------------------------------------------------ 元件
 
@@ -65,6 +69,33 @@ const learner = new Learner({
     refreshControls();
     chart.schedule();
   },
+});
+
+const identifier = new Identifier({
+  conn: app.conn,
+  learner,
+  els: {
+    button: $("id-btn"), panel: $("ask"), title: $("ask-title"), note: $("ask-note"),
+    knownRow: $("ask-known"), relearn: $("ask-relearn"), notThis: $("ask-not"),
+    oldBox: $("ask-old"), cands: $("ask-cands"), otherRow: $("ask-other-row"), other: $("ask-other"), otherGo: $("ask-other-go"),
+    form: $("ask-new"), name: $("ask-name"), nameErr: $("ask-name-err"), chips: $("ask-chips"),
+    expire: $("ask-expire"), expireLive: $("ask-expire-live"), cancel: $("ask-cancel"),
+  },
+  getLearned: () => app.learned,
+  getRemat: () => app.remat,
+  piBusy,
+  log: (text, level) => log.add(text, level),
+  onKnown: (source, label) => setSourceLabel(source, label),
+});
+
+const renamer = new Renamer({
+  conn: app.conn,
+  els: {
+    dialog: $("rename-dialog"), form: $("rename-form"), select: $("rename-label"), name: $("rename-name"),
+    message: $("rename-msg"), save: $("rename-save"), reset: $("rename-reset"), cancel: $("rename-cancel"),
+  },
+  getLearned: () => app.learned,
+  log: (text, level) => log.add(text, level),
 });
 
 const chart = new MemoryChart($("mem-chart"), $("mem-tip"), () => ({
@@ -152,6 +183,8 @@ app.conn.on("closed", ({ code, wasOpen }) => {
   app.hello = null;
   app.rematPending = null;
   clearTimeout(app.rematTimer);
+  identifier.onClosed(code);
+  renamer.onClosed();
   if (code === 1009) {
     log.add("訊息太大被樹莓派拒收：learn 的畫面超過 websockets 的 max_size，樹莓派端請設 max_size=16 * 2**20", "error");
     if (learner.active?.status === "sending") learner.onError({ message: "learn 訊息太大，樹莓派拒收" });
@@ -188,9 +221,13 @@ app.conn.on("hello", (m) => {
   if (Number.isFinite(m.mem_limit_mib)) setLimit(m.mem_limit_mib);
   app.remat = typeof m.remat === "boolean" ? m.remat : null;
   app.rematPending = null;
+  app.teacher = m.teacher && typeof m.teacher === "object" ? m.teacher : null;
   if (Array.isArray(m.learned)) setLearned(m.learned);
+  applyNames(m.names ?? {});
   setPiState(m.state ?? "idle", m.detail ?? "");
   learner.onHello(m);
+  identifier.onHello(m);
+  renderTeacher();
   log.add(`已連上 ${m.device || "樹莓派"}${m.model ? `，模型 ${m.model}` : ""}${Number.isFinite(m.cut) ? `，ℓ = ${m.cut}` : ""}，remat ${app.remat === null ? "未知" : app.remat ? "開" : "關"}`);
   renderRemat();
   refreshControls();
@@ -216,20 +253,36 @@ app.conn.on("status", (m) => {
   else if (typeof m.detail === "string") setPiState(app.piState, m.detail);
   if (typeof m.remat === "boolean") confirmRemat(m.remat);
   if (Array.isArray(m.learned)) setLearned(m.learned);
+  if (m.names && typeof m.names === "object") applyNames(m.names);
+  if (app.teacher && m.teacher && typeof m.teacher === "object") {
+    const was = app.teacher.online;
+    app.teacher = { ...app.teacher, ...m.teacher };
+    if (app.teacher.online !== was) log.add(app.teacher.online ? "Jetson 連上了" : "Jetson 連不上", app.teacher.online ? "info" : "warn");
+    renderTeacher();
+  }
   learner.onStatus(m);
+  identifier.onStatus(m);
   refreshControls();
 });
 
 app.conn.on("prediction", (m) => pump.handle(m));
-app.conn.on("learn_progress", (m) => learner.onProgress(m));
+app.conn.on("proposal", (m) => identifier.onProposal(m));
+
+app.conn.on("learn_progress", (m) => {
+  identifier.onLearnMessage(m);
+  learner.onProgress(m);
+});
 
 app.conn.on("learn_done", (m) => {
+  identifier.onLearnMessage(m);
   const r = learner.onDone(m);
+  if (r.source) setSourceLabel(r.source, r.label);
   if (Array.isArray(m.learned)) setLearned(m.learned);
   else if (Number.isInteger(r.label)) setLearned([...app.learned, r.label]);
 });
 
 app.conn.on("learn_failed", (m) => {
+  if (identifier.onLearnFailed(m)) return;
   learner.onFailed(m);
   if (m.reason === "oom") {
     const rec = document.querySelector(".recorder");
@@ -239,6 +292,7 @@ app.conn.on("learn_failed", (m) => {
 });
 
 app.conn.on("error", (m) => {
+  if (!identifier.onError(m)) return;
   log.add(`樹莓派回報：${m.message || "錯誤"}`, "error");
   if (m.ref === "set_remat") {
     app.rematPending = null;
@@ -246,6 +300,7 @@ app.conn.on("error", (m) => {
     renderRemat();
   }
   if (m.ref === "learn") learner.onError(m);
+  if (m.ref === "rename") renamer.onError(m);
 });
 
 function renderConn() {
@@ -300,6 +355,8 @@ $("conn-cancel").addEventListener("click", () => dlg.close());
 $("conn-disconnect").addEventListener("click", () => {
   dlg.close();
   app.conn.disconnect();
+  identifier.onClosed();
+  renamer.onClosed();
   app.hello = null;
   log.add("已中斷連線");
   renderConn();
@@ -365,7 +422,7 @@ function setPiState(state, detail) {
 }
 
 function renderPiState() {
-  const names = { idle: "待命", learning: "學習中", loading: "載入中", error: "錯誤" };
+  const names = { idle: "待命", identifying: "辨認物件中", learning: "學習中", loading: "載入中", error: "錯誤" };
   let text = names[app.piState] ?? app.piState ?? "—";
   if (app.piState === "idle" && performance.now() - app.lastResultAt < 2000) text = "辨識中";
   if (!app.conn.isOpen) text = "未連線";
@@ -386,6 +443,31 @@ function setLimit(v) {
 function setLearned(list) {
   app.learned = new Set(list.filter(Number.isInteger));
   fillLabelSelect($("learn-label"), { emptyText: "選擇物件…", learned: app.learned });
+}
+
+/** 自訂名稱變了：所有顯示名稱的地方一起更新 */
+function applyNames(names) {
+  if (setCustomNames(names)) {
+    fillLabelSelect($("gt-select"), { emptyText: "不知道" });
+    fillLabelSelect($("learn-label"), { emptyText: "選擇物件…", learned: app.learned });
+    renderClips();
+    learner.onNames();
+  }
+  renamer.onNames();
+}
+
+/** 有沒有 Jetson 老師決定要不要顯示自動標記；有的話，自己選類別收進次要的位置 */
+function renderTeacher() {
+  const on = Boolean(app.teacher);
+  const box = $("manual");
+  if (box.dataset.teacher !== String(on)) {
+    box.dataset.teacher = String(on);
+    box.open = !on;
+  }
+  $("identify").hidden = !on;
+  $("rename-btn").hidden = !on;
+  $("learn-aside").textContent = on ? "按「這是什麼？」，或自己選類別，送到樹莓派跑 Learn mode" : "從目前的輸入平均擷取畫面，送到樹莓派跑 Learn mode";
+  refreshControls();
 }
 
 function renderTelemetry(s) {
@@ -558,10 +640,27 @@ async function useSource(src) {
   app.source = src;
   $("src-desc").textContent = `${src.name}，${src.describe()}`;
   $("clip-select").title = `${src.name}，${src.describe()}`;
-  setGt(src.gt);
+  identifier.clearResult();
+  // 檔名裡的編號是 CORe50 的；那個位置已經改成別的物件時就不能當正確答案
+  const taught = taughtLabel(src.group);
+  const gt = Number.isInteger(taught) ? taught : src.gt !== null && customName(src.gt) === null ? src.gt : null;
+  setGt(gt);
   src.play();
   refreshControls();
-  log.add(`載入 ${src.name}（${src.describe()}）${src.gt !== null ? `，正確答案 ${labelName(src.gt)}` : ""}`);
+  log.add(`載入 ${src.name}（${src.describe()}）${gt !== null ? `，正確答案 ${labelName(gt)}` : ""}`);
+}
+
+const taughtLabel = (group) => group?.taught ?? app.taught.get(group?.label);
+
+/** 自動標記之後才知道這個輸入是哪個物件。攝影機前的東西會換，不能記 */
+function setSourceLabel(src, label) {
+  if (src.kind === "camera" || !Number.isInteger(label)) return;
+  if (src.group) {
+    src.group.taught = label;
+    if (src.group.label !== null) app.taught.set(src.group.label, label); // 同一個物件的其他片段也適用
+  }
+  renderClips();
+  if (app.source === src) setGt(label);
 }
 
 function setLibrary(groups) {
@@ -573,9 +672,18 @@ function setLibrary(groups) {
   sel.replaceChildren(...groups.map((g, i) => {
     const o = document.createElement("option");
     o.value = String(i);
-    o.textContent = `${g.name}${g.label !== null ? `　${labelName(g.label)}` : ""}（${g.items.length} 張）`;
     return o;
   }));
+  renderClips();
+}
+
+function renderClips() {
+  app.library.forEach((g, i) => {
+    const taught = taughtLabel(g);
+    const name = Number.isInteger(taught) ? labelName(taught) : g.label !== null ? defaultName(g.label) : "";
+    const o = $("clip-select").options[i];
+    if (o) o.textContent = `${g.name}${name ? `　${name}` : ""}（${g.items.length} 張）`;
+  });
 }
 
 async function handleEntries(entries) {
@@ -754,16 +862,41 @@ function showPrediction(msg, { rtt, frame }) {
 
 // ------------------------------------------------------------------ 學習
 
-function learnBlocker() {
+/** 自動標記和手動學習共用的條件 */
+function captureBlocker() {
   if (!app.conn.isOpen) return "先連上樹莓派。";
   if (!app.hello) return "等待樹莓派回應。";
   if (!app.source) return "先載入輸入：圖片資料夾、影片檔或攝影機。";
   if (learner.busy) return "正在學習，完成後才能再學。";
   if (app.piState === "learning") return "樹莓派正在學習。";
+  if (app.piState === "identifying") return "樹莓派正在辨認物件，請稍等。";
   if (app.piState === "loading") return "樹莓派正在載入，請稍等。";
   if (app.piState === "error") return "樹莓派回報錯誤，請看樹莓派端的 log。";
-  if ($("learn-label").value === "") return "選擇要學的物件。";
   return null;
+}
+
+function learnBlocker() {
+  return captureBlocker()
+    ?? (identifier.asking ? "先回答「這是什麼？」的問題。" : $("learn-label").value === "" ? "選擇要學的物件。" : null);
+}
+
+function renderIdentify() {
+  if (!app.teacher) return;
+  identifier.tick();
+  const src = app.source;
+  const blocker = captureBlocker();
+  const offline = app.teacher.online === false;
+  const hint = src?.kind === "camera"
+    ? `把物件放到鏡頭前，按下後慢慢轉動約 ${IDENTIFY_FRAMES / 10} 秒。`
+    : "不用選類別，按一下就會自己辨認、自己學。";
+  const m = identifier.message() ?? { text: blocker ?? hint };
+  for (const [id, text] of [["id-msg", m.text], ["id-step", m.step ?? ""]]) {
+    if ($(id).textContent !== text) $(id).textContent = text;
+  }
+  $("id-line").dataset.level = m.level ?? "";
+  $("id-rename").hidden = !Number.isInteger(m.renameLabel) || !app.learned.has(m.renameLabel);
+  $("id-btn").setAttribute("aria-disabled", String(Boolean(blocker)));
+  $("id-offline").hidden = !offline || !app.conn.isOpen || identifier.asking; // 詢問的面板自己會說
 }
 
 function learnCount() {
@@ -795,6 +928,8 @@ function refreshControls() {
   }
   $("learn-label").disabled = learner.busy;
   $("learn-n").disabled = learner.busy;
+  $("rename-btn").disabled = !app.hello || !app.learned.size;
+  renderIdentify();
   renderRemat();
 }
 
@@ -812,6 +947,21 @@ $("learn-btn").addEventListener("click", async () => {
     refreshControls();
   }
 });
+
+// 用 aria-disabled 而不是 disabled，按下之後焦點才不會不見
+$("id-btn").addEventListener("click", async () => {
+  if (!app.teacher || captureBlocker()) return;
+  const src = app.source;
+  if (src.kind === "camera") showBusy("擷取中，請慢慢轉動物體", true);
+  try {
+    await identifier.start({ source: src, size: app.inputSize });
+  } finally {
+    hideBusy();
+    refreshControls();
+  }
+});
+$("id-rename").addEventListener("click", () => renamer.open(identifier.message()?.renameLabel ?? null));
+$("rename-btn").addEventListener("click", () => renamer.open());
 
 // ------------------------------------------------------------------ 圖表範圍、匯出
 
@@ -838,12 +988,13 @@ $("export-csv").addEventListener("click", () => {
     return;
   }
   const runs = learner.runs.filter((r) => r.start);
-  const lines = ["time,unix_ms,mem_mib,mem_peak_mib,temp_c,arm_mhz,cpu_pct,throttled,learn_seq,learn_remat,learn_object"];
+  const lines = ["time,unix_ms,mem_mib,mem_peak_mib,temp_c,arm_mhz,cpu_pct,throttled,learn_seq,learn_remat,learn_object,learn_name"];
   for (const s of app.samples) {
     const r = runs.find((x) => s.t >= x.start && s.t <= (x.end ?? Infinity));
     lines.push([
       new Date(s.t).toISOString(), s.t, s.mem, s.memPeak, s.temp, s.mhz, s.cpu, s.throttled,
       r?.seq, r ? r.remat : null, r && r.label !== null ? objectCode(r.label) : null,
+      r && r.label !== null ? labelName(r.label, r.name) : null,
     ].map(csvCell).join(","));
   }
   download(`eai-memory-${stamp()}.csv`, `${lines.join("\n")}\n`, "text/csv");
@@ -876,6 +1027,7 @@ setInterval(() => {
   renderConn();
   renderPiState();
   if (learner.busy) learner.render();
+  else renderIdentify();
   const age = performance.now() - app.lastResultAt;
   $("predict-panel").dataset.stale = String(Number.isFinite(age) && age > STALE_MS);
   $("pred-age").textContent = Number.isFinite(age) ? (age < 1000 ? "剛剛更新" : `${Math.round(age / 1000)} 秒前`) : "";

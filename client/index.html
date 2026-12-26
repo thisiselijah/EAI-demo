@@ -100,6 +100,48 @@
           </select>
         </label>
       </div>
+
+      <!-- 自動標記：hello 有 teacher 時才顯示 -->
+      <div class="identify" id="identify" hidden>
+        <button type="button" class="btn primary wide" id="id-btn" aria-describedby="id-msg">這是什麼？</button>
+        <p class="id-line" id="id-line">
+          <span id="id-msg" role="status"></span>
+          <span class="id-step" id="id-step"></span>
+          <button type="button" class="btn small" id="id-rename" hidden>改名</button>
+        </p>
+        <p class="id-offline" id="id-offline" role="status" hidden>Jetson 連不上。還是可以學，但要自己取名。</p>
+
+        <section class="ask" id="ask" aria-labelledby="ask-title" hidden>
+          <h3 id="ask-title" tabindex="-1"></h3>
+          <p class="ask-note" id="ask-note"></p>
+          <div class="ask-row" id="ask-known">
+            <button type="button" class="btn" id="ask-relearn" data-learn>再學一次</button>
+            <button type="button" class="btn" id="ask-not">不是，是別的物件</button>
+          </div>
+          <div class="ask-old" id="ask-old" role="group" aria-labelledby="ask-old-label">
+            <p class="ask-label" id="ask-old-label">學過的物件，再學一次</p>
+            <div class="ask-cands" id="ask-cands"></div>
+            <div class="ask-row" id="ask-other-row">
+              <select id="ask-other" class="ask-select" aria-label="學過的物件"></select>
+              <button type="button" class="btn" id="ask-other-go" data-learn>再學一次</button>
+            </div>
+          </div>
+          <form class="ask-new" id="ask-new" novalidate>
+            <label class="field">
+              <span>新物件的名稱</span>
+              <input type="text" id="ask-name" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-describedby="ask-name-err">
+            </label>
+            <p class="field-err" id="ask-name-err" role="alert" hidden></p>
+            <div class="chips" id="ask-chips" role="group" aria-label="Jetson 建議的名稱"></div>
+            <button type="submit" class="btn primary" data-learn>學成新物件</button>
+          </form>
+          <div class="ask-foot">
+            <span class="ask-expire" id="ask-expire"></span>
+            <span class="sr-only" id="ask-expire-live" role="status"></span>
+            <button type="button" class="btn" id="ask-cancel">取消</button>
+          </div>
+        </section>
+      </div>
     </section>
 
     <!-- 預測 -->
@@ -195,10 +237,12 @@
     <section class="panel learn" aria-labelledby="h-learn">
       <div class="panel-head">
         <h2 id="h-learn">學習新物件</h2>
-        <span class="aside">從目前的輸入平均擷取畫面，送到樹莓派跑 Learn mode</span>
+        <span class="aside" id="learn-aside">從目前的輸入平均擷取畫面，送到樹莓派跑 Learn mode</span>
       </div>
       <div class="learn-body">
         <div class="learn-form">
+          <details class="manual" id="manual" data-teacher="false" open>
+          <summary>自己選類別</summary>
           <div class="learn-fields">
             <label class="field grow">
               <span>要學的物件</span>
@@ -211,6 +255,7 @@
           </div>
           <button type="button" class="btn primary wide" id="learn-btn" disabled>學習這個物件</button>
           <p class="learn-why" id="learn-why">先連上樹莓派並載入輸入。</p>
+          </details>
 
           <div class="progress" id="learn-progress" hidden>
             <div class="progress-head">
@@ -234,6 +279,7 @@
           <div class="runs-head">
             <h3>學習紀錄</h3>
             <div class="runs-actions">
+              <button type="button" class="btn small" id="rename-btn" hidden>幫物件改名</button>
               <button type="button" class="btn small" id="export-csv">下載記憶體 CSV</button>
               <button type="button" class="btn small" id="export-json">下載紀錄 JSON</button>
             </div>
@@ -274,6 +320,27 @@
         <span class="spacer"></span>
         <button type="button" class="btn" id="conn-cancel">取消</button>
         <button type="submit" class="btn primary" id="conn-go" value="connect">連線</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="conn-dialog" id="rename-dialog" aria-labelledby="rename-title">
+    <form method="dialog" id="rename-form" novalidate>
+      <h2 id="rename-title">幫物件改名</h2>
+      <label class="field">
+        <span>學過的物件</span>
+        <select id="rename-label"></select>
+      </label>
+      <label class="field">
+        <span>新名稱（最多 24 個字）</span>
+        <input type="text" id="rename-name" autocomplete="off" spellcheck="false" aria-describedby="rename-msg">
+      </label>
+      <p class="field-err" id="rename-msg" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="rename-reset"></button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="rename-cancel">取消</button>
+        <button type="submit" class="btn primary" id="rename-save">改名</button>
       </div>
     </form>
   </dialog>
