@@ -165,6 +165,8 @@ from pathlib import Path
 import torch
 
 weights, state_dir = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(state_dir.parent))
+from objects import Registry
 running = Path(sys.argv[3]).name.removesuffix(".pth") if sys.argv[3] else ""
 cats = ["插頭轉接器", "手機", "剪刀", "燈泡", "罐子", "眼鏡", "球", "麥克筆", "杯子", "遙控器"]
 pths = sorted(weights.glob("*.pth"))
@@ -182,7 +184,11 @@ for p in pths:
     when = time.strftime("%m-%d %H:%M", time.localtime(st.stat().st_mtime))
     print(f"    學過的狀態：{when} 更新，{len(learned)} 個物件，buffer {d['buffer']['size']} 筆")
     if learned:
-        print("    " + "、".join(f"o{l + 1} {cats[l // 5]} #{l % 5 + 1}" for l in learned))
+        try:  # 自動標記取的、使用者改的名稱
+            names = Registry(state_dir / f"{p.stem}.objects.npz").names
+        except Exception:  # noqa: BLE001  檔案壞了就用預設名稱
+            names = {}
+        print("    " + "、".join(names.get(l) or f"o{l + 1} {cats[l // 5]} #{l % 5 + 1}" for l in learned))
 print("▶ 正在用" if running else "（服務沒有在跑）")
 PY
 EOF

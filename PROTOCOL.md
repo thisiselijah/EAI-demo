@@ -120,7 +120,7 @@ client                                   樹莓派
 ```
 
 - `id`：照抄 `frame` 的 `id`。
-- `topk`：機率由大到小，最多 5 個。`label` 是物件編號 0–49（o1–o50），和 `src/core50.py` 相同；可以另外附 `name`，否則 client 用 CORe50 的類別名稱。
+- `topk`：機率由大到小，最多 5 個，只有學過的類別（還沒學過任何物件時才會有其他類別）。`label` 是物件編號 0–49（o1–o50），和 `src/core50.py` 相同；可以另外附 `name`，否則 client 用 CORe50 的類別名稱。
 - `infer_ms`：樹莓派上的推論時間（凍結段加可訓練段），不含網路。
 - 忙碌時不用推論，直接回 `{"type": "prediction", "id": 7, "skipped": "busy"}`，client 會等一下再送。
 
@@ -131,7 +131,7 @@ client                                   樹莓派
 ```
 
 - `phase`：`encode`（凍結段把新影像算成 latent）或 `train`（訓練可訓練段）。
-- `step`：已經**完成**幾步，`steps`：總步數。開始訓練時送一則 `step: 0`，之後每做完一步送一則。`encode` 時兩者可以是已經算好的張數和總張數。Learn mode 是 60 張新的加 300 筆 replay、batch 64、2 epochs，所以 `steps` 是 12。
+- `step`：已經**完成**幾步，`steps`：總步數。開始訓練時送一則 `step: 0`，之後每做完一步送一則。`encode` 時兩者可以是已經算好的張數和總張數。Learn mode 是 60 張新的加 300 筆 replay、batch 64、2 epochs，所以 `steps` 是 12；replay 還不到 300 筆時會比較少（第一個物件 2 步，之後至少 8 步）。
 - `elapsed_s`：從收到 `learn` 開始算的秒數。
 - `loss` 可以省略。也可以附上 `label`、`remat`，同時連著的其他 client 才知道在學什麼。
 
@@ -312,3 +312,43 @@ client                                   樹莓派                          Jets
 
 成功就送 `status`（帶新的 `names`）。`name` 去掉頭尾空白後 1–24 個字；空字串表示改回預設名稱。
 `label` 必須是學過的，否則回 `error`（`ref: "rename"`）。
+
+## 沒看過和背景（v1 的擴充）
+
+分類模型一定會從學過的類別裡選一個。這兩個功能讓畫面可以說「沒看過」和「沒有物件」。
+
+### 即時把關：`prediction` 多一個 `gate`
+
+樹莓派在 `idle` 時，每隔約 0.6 秒把收到的最新一張 `frame` 交給 Jetson 算特徵，用最近 5 張的平均和已學物件比。
+每個 client 分開算；畫面換成別的東西時重新累積。
+
+```json
+{"type": "prediction", "id": 7, "topk": [{"label": 49, "prob": 0.98, "name": "滑鼠 #1"}], "infer_ms": 398.0,
+ "gate": {"decision": "new", "label": 49, "name": "滑鼠 #1", "sim": 0.21, "frames": 4, "age_s": 0.4}}
+```
+
+- `decision`：
+  - `new`：和學過的都不像。至少看了 3 張才會這樣說。
+  - `known`：像 `label` 這個物件。
+  - `unsure`：不確定，或張數還不夠。
+  - `background`：畫面是背景，沒有物件。
+- `label`、`name`、`sim`：最像的已學類別（包含背景）和相似度；沒有可以比的就省略。
+- `frames`：這次平均了幾張。`age_s`：最新一次比對距離現在幾秒。
+- 沒有 `gate` 欄位就是沒有把關（沒設 Jetson、Jetson 離線、還沒有結果，或結果超過 5 秒），client 照以前的方式顯示。
+- 有學過的物件還沒有特徵時，不會說 `new`，改回 `unsure`。
+
+### `learn_background`（client → 樹莓派）
+
+```json
+{"type": "learn_background", "run": "r5", "format": "png", "frames": ["<base64>", "…"]}
+```
+
+拍一段沒有物件的畫面當「背景」類別。沒有 Jetson 也能用。`frames` 和 `learn` 一樣，之後走一般的
+`learn_progress` → `learn_done`／`learn_failed`。`label` 由樹莓派決定；背景只有一個類別，再送一次就是補充新的背景。
+
+`hello`、`status` 多一個 `background`：背景類別的 label，還沒學過是 `null`。樹莓派端不支援時整個欄位省略，client 就不顯示背景按鈕。
+背景的名稱固定是「背景」，會出現在 `names` 裡，不能改名，也不會出現在 `proposal.candidates` 裡（下一條除外）。
+`topk[0]` 是背景時，client 顯示「沒有物件」。
+
+`identify` 看到的是背景時，`proposal` 是 `decision: "known"`，`candidates[0]` 是背景。使用者可以選「有東西，是新物件」，
+照一般的 `confirm`（`label: null`）；選「再學一次」就是補充背景。

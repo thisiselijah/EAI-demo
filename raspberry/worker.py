@@ -22,6 +22,11 @@ Learn mode（和 src.cl.LatentReplay、src.nas.LearnMode 相同）：新的 late
 batch 64、2 epochs、SGD momentum 0.9、FP16 buffer 1500 筆、新舊不合併。
 每步固定 64 筆（最後一批從這次的資料再隨機補滿），Rockmate 排程是依這個形狀求的；
 buffer 有 300 筆以上時是 (60 + 300) / 64 → 6 批 × 2 epochs = 12 步。
+物件還少時照 2 epochs 算只有幾步，所以第二個物件起至少跑 MIN_STEPS 步。
+
+只在學過的類別（加上正在學的）之間算交叉熵，辨識時也只在學過的類別裡選。和 src.cl 不同（那邊第 0 批就有 10 類）：
+這裡一次只來一個物件，如果和全部 50 類一起算，學第一個物件時會把其他類別的 logit 壓得很低，之後每個新物件的
+loss 從 10 以上開始，常常學不進去或蓋掉舊的。
 
 logits 蒸餾（--distill ALPHA，DER++ 的做法，0 = 關閉）：每次學完，替剛寫進 buffer 的 latent 存下模型當時的
 logits（FP16，還沒學過的類別是 NaN）；之後 loss = 交叉熵 + ALPHA × MSE（現在的 logits, 存下的 logits），
@@ -59,6 +64,9 @@ MiB = 2**20
 GiB = 2**30
 NUM_CLASSES = 50
 STATE_VERSION = 1
+# 第二個物件起，每次學習至少幾步。CORe50 6 種順序、各學 4 個物件，換場景測（nas-p2）：不設下限 0.876、8 步 0.915、
+# 12 步 0.911（不遮沒學過的類別時是 0.635、沒測、0.720）
+MIN_STEPS = 8
 
 
 def emit(msg: dict):
@@ -235,6 +243,12 @@ class Worker:
         x = torch.frombuffer(raw, dtype=torch.uint8).view(n, h, w, c).permute(0, 3, 1, 2)
         return normalize(x)
 
+    def unseen(self, *also) -> "torch.Tensor":
+        """沒學過的類別是 True；also 是要當成學過的（正在學的）"""
+        mask = self.torch.ones(NUM_CLASSES, dtype=self.torch.bool)
+        mask[[*self.learned, *also]] = False
+        return mask
+
     def infer(self, msg):
         torch = self.torch
         x = self.images(msg)
@@ -243,8 +257,10 @@ class Worker:
         with torch.no_grad():
             logits = self.net.forward_plastic(self.net.forward_frozen(x, self.cut), self.cut)
         ms = (time.perf_counter() - t0) * 1000
+        if self.learned:
+            logits = logits.masked_fill(self.unseen(), float("-inf"))
         p = torch.softmax(logits[0], 0)
-        top = torch.topk(p, 5)
+        top = torch.topk(p, min(5, len(self.learned) or 5))
         emit({"ev": "prediction", "id": msg.get("id"), "infer_ms": round(ms, 1),
               "topk": [{"label": int(i), "prob": round(float(v), 4)} for v, i in zip(top.values, top.indices)]})
 
@@ -282,6 +298,9 @@ class Worker:
         bs = self.cfg.batch
         per_epoch = math.ceil(n / bs)
         steps = per_epoch * self.cfg.epochs
+        if len(self.buffer):  # 只有一個類別時 loss 固定是 0，多跑沒有用
+            steps = max(steps, MIN_STEPS)
+        unseen = self.unseen(label)
         for m in self.net.plastic_modules(self.cut):
             m.train()
         emit({"ev": "progress", "phase": "train", "step": 0, "steps": steps})
@@ -289,12 +308,12 @@ class Worker:
         yb = torch.empty(bs, dtype=torch.long)
         tb = torch.empty(bs, NUM_CLASSES)  # 蒸餾的目標，新樣本整列是 NaN
         step = 0
-        for _ in range(self.cfg.epochs):
+        for _ in range(math.ceil(steps / per_epoch)):
             perm = torch.randperm(n, generator=self.gen)
             pad = per_epoch * bs - n  # 最後一批補滿 64 筆，形狀固定
             if pad:
                 perm = torch.cat([perm, torch.randint(0, n, (pad,), generator=self.gen)])
-            for i in range(per_epoch):
+            for i in range(min(per_epoch, steps - step)):  # 最後一個 epoch 可能只跑一部分
                 idx = perm[i * bs:(i + 1) * bs]
                 s0 = 0
                 tb.fill_(float("nan"))
@@ -306,7 +325,7 @@ class Worker:
                         tb[sel] = tp[idx[sel] - s0].float()
                     s0 += sz
                 out = model(zb)
-                loss = F.cross_entropy(out, yb)
+                loss = F.cross_entropy(out.masked_fill(unseen, float("-inf")), yb)
                 has = ~torch.isnan(tb)
                 if alpha > 0 and has.any():
                     # 除以固定的 NUM_CLASSES 而不是學過的類別數：不然剛開始只有一兩類時，每個 logit 的梯度太大，會發散
@@ -333,8 +352,7 @@ class Worker:
     def store_logits(self, slots):
         """把模型現在對 buffer 這些位置的 logits 存起來，還沒學過的類別存 NaN"""
         torch = self.torch
-        unseen = torch.ones(NUM_CLASSES, dtype=torch.bool)
-        unseen[sorted(self.learned)] = False
+        unseen = self.unseen()
         with torch.no_grad():
             for s in slots.split(16):
                 out = self.net.forward_plastic(self.buffer.z[s].float(), self.cut)

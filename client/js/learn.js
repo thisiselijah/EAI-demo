@@ -1,12 +1,13 @@
 // Learn mode：擷取畫面、送出 learn、顯示進度，並記錄每次的時間和峰值記憶體（比較 remat 開和關）
 
-import { customName, labelName, objectCode } from "./core50.js";
+import { BACKGROUND_NAME, backgroundLabel, customName, isBackground, labelName, objectCode } from "./core50.js";
 import { fmt, fmtSeconds } from "./format.js";
 import { drawTile } from "./charts.js";
 
 const DEFAULT_STEPS = 12;
 const ACTIVE = new Set(["capturing", "sending", "identifying", "confirming", "running"]);
-const runName = (r) => labelName(r.label, r.name);
+const hasLabel = (r) => r.label !== null && r.label !== undefined;
+const runName = (r) => (hasLabel(r) ? labelName(r.label, r.name) : r.name ?? "—");
 
 export const newRunId = () => `r${Date.now().toString(36)}`;
 
@@ -42,16 +43,21 @@ export class Learner {
     return this.busy && this.active.status !== "running";
   }
 
-  /** 擷取 n 張並送出 learn */
-  async start({ source, label, n, remat, size }) {
+  /** 擷取 n 張並送出 learn；background 是拍背景（learn_background，label 由樹莓派決定） */
+  async start({ source, label = null, n, remat, size, background = false }) {
     if (this.busy) return;
-    const run = this._newRun({ id: newRunId(), label, remat, own: true });
+    const run = this._newRun({ id: newRunId(), label: background ? backgroundLabel() : label, remat, own: true });
+    if (background) {
+      run.background = true;
+      run.source = source;
+      run.name = BACKGROUND_NAME;
+    }
     const frames = await this.capture(run, source, n, size);
     if (!frames) return;
     const payload = {
-      type: "learn",
+      type: background ? "learn_background" : "learn",
       run: run.id,
-      label,
+      ...(background ? {} : { label }),
       format: frames[0].format,
       frames: frames.map((f) => f.image),
     };
@@ -63,7 +69,7 @@ export class Learner {
       this._fail(run, "failed", "連線中斷，沒有送出");
       return;
     }
-    this.log(`送出 ${frames.length} 張要學的畫面（${(run.sentBytes / 1048576).toFixed(1)} MB），物件 ${labelName(label)}，remat ${remat ? "開" : "關"}`);
+    this.log(`送出 ${frames.length} 張要學的畫面（${(run.sentBytes / 1048576).toFixed(1)} MB），${background ? "" : "物件 "}${runName(run)}，remat ${remat ? "開" : "關"}`);
     this.render();
   }
 
@@ -132,7 +138,7 @@ export class Learner {
 
   /** 學完、而且樹莓派的 names 已經有這個名稱，之後就跟著 names（改名後舊紀錄也會更新） */
   _settleName(r) {
-    if (r.name && r.status === "done" && customName(r.label)) r.name = null;
+    if (r.name && r.status === "done" && (customName(r.label) || isBackground(r.label))) r.name = null;
   }
 
   // ---------------------------------------------------------------- 樹莓派的訊息
@@ -249,7 +255,7 @@ export class Learner {
 
   _makeRun({ id, label, remat, own }) {
     return {
-      id, seq: null, label, name: null, remat, own,
+      id, seq: null, label, name: null, background: false, remat, own,
       n: null, captured: 0, status: "running", phase: null,
       step: 0, steps: DEFAULT_STEPS, encodeDone: 0, encodeTotal: null,
       elapsed: null, elapsedAt: null, trainStartAt: null, stepAt: null,
@@ -276,7 +282,7 @@ export class Learner {
     r.end = Date.now();
     if (r.start === null) r.start = r.end;
     if (this.active === r) this.active = null;
-    this.log(`${r.label !== null ? `${runName(r)}：` : ""}${message}`, status === "oom" ? "error" : "warn");
+    this.log(`${hasLabel(r) || r.name ? `${runName(r)}：` : ""}${message}`, status === "oom" ? "error" : "warn");
     this.render();
   }
 
@@ -387,7 +393,7 @@ export class Learner {
       ol.children[i].dataset.s = s;
     });
 
-    const name = r.label !== null && r.label !== undefined ? runName(r) : "物件";
+    const name = hasLabel(r) || r.name ? runName(r) : "物件";
     let phase = "";
     switch (r.status) {
       case "capturing":
@@ -447,8 +453,8 @@ export class Learner {
     };
     const obj = document.createElement("span");
     obj.className = "run-obj";
-    obj.textContent = r.label !== null && r.label !== undefined ? runName(r) : "—";
-    if (r.label !== null && r.label !== undefined) {
+    obj.textContent = runName(r);
+    if (hasLabel(r)) {
       const s = document.createElement("small");
       s.textContent = objectCode(r.label);
       obj.append(s);
@@ -495,7 +501,7 @@ export class Learner {
   exportRuns() {
     return this.runs.map((r) => ({
       seq: r.seq, run: r.id, label: r.label, object: r.label !== null ? objectCode(r.label) : null,
-      name: r.label !== null ? runName(r) : null, remat: r.remat, frames: r.n, status: r.status,
+      name: hasLabel(r) || r.name ? runName(r) : null, background: Boolean(r.background || isBackground(r.label)), remat: r.remat, frames: r.n, status: r.status,
       started_at: r.start ? new Date(r.start).toISOString() : null,
       ended_at: r.end ? new Date(r.end).toISOString() : null,
       train_s: r.trainS, encode_s: r.encodeS, steps: r.steps, peak_mib: r.peak, message: r.message || null,

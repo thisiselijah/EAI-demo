@@ -119,7 +119,8 @@ export class MemoryChart {
     const c = colors();
     const { ctx, w, h } = setupCanvas(this.canvas);
     const { samples, runs, limit, live } = this.getData();
-    const pad = { l: 52, r: 78, t: 30, b: 26 };
+    const small = w < 480; // 寬螢幕版面右欄的小圖
+    const pad = small ? { l: 38, r: 48, t: 10, b: 22 } : { l: 52, r: 78, t: 30, b: 26 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
     ctx.clearRect(0, 0, w, h);
@@ -158,6 +159,7 @@ export class MemoryChart {
     }
     const [, minorT, majorT] = TIME_STEPS.find(([lim]) => span <= lim);
     const tz = new Date().getTimezoneOffset() * 60e3; // 粗格對齊本地時間的整分
+    let labelRight = -Infinity; // 圖小的時候，放不下的時間標籤就跳過
     for (let t = Math.ceil((tStart - tz) / minorT) * minorT + tz; t <= tEnd; t += minorT) {
       const major = (t - tz) % majorT === 0;
       ctx.strokeStyle = major ? c.gridMajor : c.grid;
@@ -171,8 +173,13 @@ export class MemoryChart {
         ctx.font = `11px ${c.font}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        const label = fmtClock(new Date(t));
-        ctx.fillText(majorT >= 60e3 ? label.slice(0, 5) : label, x, pad.t + ph + 7);
+        const clock = fmtClock(new Date(t));
+        const label = majorT >= 60e3 ? clock.slice(0, 5) : clock;
+        const half = ctx.measureText(label).width / 2;
+        if (x - half >= labelRight + 6) {
+          ctx.fillText(label, x, pad.t + ph + 7);
+          labelRight = x + half;
+        }
       }
     }
 
@@ -208,7 +215,7 @@ export class MemoryChart {
           ctx.beginPath();
           ctx.rect(x0, 0, Math.max(0, x1 - x0), h);
           ctx.clip();
-          const title = `學習 ${r.label !== null && r.label !== undefined ? labelName(r.label, r.name) : ""}`;
+          const title = `學習 ${r.label !== null && r.label !== undefined ? labelName(r.label, r.name) : r.name ?? ""}`;
           const sub = r.remat === false ? "remat 關" : r.remat === true ? "remat 開" : "";
           ctx.textAlign = "left";
           ctx.textBaseline = "top";
@@ -279,7 +286,7 @@ export class MemoryChart {
     }
     ctx.textBaseline = "bottom";
     ctx.textAlign = "left";
-    ctx.fillText("MiB", 8, pad.t - 8);
+    if (!small) ctx.fillText("MiB", 8, pad.t - 8);
 
     // 曲線：上限以下藍、以上紅
     const pts = [];
@@ -402,7 +409,7 @@ export class MemoryChart {
       ctx.font = `14px ${c.font}`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText("連上樹莓派後，記憶體曲線會從這裡開始畫", pad.l + pw / 2, pad.t + ph / 2);
+      ctx.fillText(small ? "連上樹莓派後開始畫" : "連上樹莓派後，記憶體曲線會從這裡開始畫", pad.l + pw / 2, pad.t + ph / 2);
     }
   }
 

@@ -6,19 +6,24 @@ import {
   centerSquare, filesFromDrop, filesFromInput, groupImageFiles,
 } from "./sources.js";
 import { MemoryChart, Sparkline } from "./charts.js";
-import { customName, defaultName, fillLabelSelect, labelName, objectCode, setCustomNames } from "./core50.js";
+import {
+  backgroundLabel, customName, defaultName, fillLabelSelect, isBackground, labelName, objectCode, setBackground, setCustomNames,
+} from "./core50.js";
 import { decodeThrottled, download, fmt, stamp, store } from "./format.js";
 import { FramePump } from "./framepump.js";
+import { AutoLearn } from "./autolearn.js";
 import { IDENTIFY_FRAMES, Identifier } from "./identify.js";
 import { Learner } from "./learn.js";
 import { EventLog } from "./log.js";
 import { Renamer } from "./rename.js";
+import { Steady, judge, score } from "./verdict.js";
 
 const $ = (id) => document.getElementById(id);
 const PROTOCOL = 1;
 const DEFAULT_PORT = 8765;
 const MAX_SAMPLES = 60000; // 每秒 4 筆約 4 小時
 const STALE_MS = 3000;
+const RESULT_GAP_MS = 1500; // 辨識停了這麼久，下一張結果就直接顯示
 const SPARK_MS = 5 * 60e3;
 const ENCODE = { format: "jpeg", quality: 0.92, preferOriginal: true };
 
@@ -37,6 +42,8 @@ const app = {
   learned: new Set(),
   taught: new Map(), // CORe50 檔名的物件編號 → 自動標記後實際學在哪個 label
   teacher: null, // {online, model}；null 是樹莓派沒有自動標記
+  hasBackground: false, // 樹莓派能不能拍背景（hello 有 background）
+  bgRun: null, // 這個頁面最近一次拍背景
   samples: [], // {t, mem, memPeak, temp, mhz, cpu, throttled}
   lastTelemetryAt: -Infinity,
   source: null,
@@ -48,6 +55,8 @@ const app = {
 };
 
 const num = (v) => (typeof v === "number" ? v : v === null || v === undefined || v === "" ? NaN : Number(v));
+/** 學過的物件，不含背景 */
+const learnedObjects = () => new Set([...app.learned].filter((l) => !isBackground(l)));
 const piBusy = () => ["learning", "loading", "identifying"].includes(app.piState);
 
 // ------------------------------------------------------------------ 元件
@@ -78,10 +87,10 @@ const identifier = new Identifier({
     button: $("id-btn"), panel: $("ask"), title: $("ask-title"), note: $("ask-note"),
     knownRow: $("ask-known"), relearn: $("ask-relearn"), notThis: $("ask-not"),
     oldBox: $("ask-old"), cands: $("ask-cands"), otherRow: $("ask-other-row"), other: $("ask-other"), otherGo: $("ask-other-go"),
-    form: $("ask-new"), name: $("ask-name"), nameErr: $("ask-name-err"), chips: $("ask-chips"),
+    form: $("ask-new"), name: $("ask-name"), nameLabel: $("ask-name-label"), nameErr: $("ask-name-err"), chips: $("ask-chips"),
     expire: $("ask-expire"), expireLive: $("ask-expire-live"), cancel: $("ask-cancel"),
   },
-  getLearned: () => app.learned,
+  getLearned: learnedObjects,
   getRemat: () => app.remat,
   piBusy,
   log: (text, level) => log.add(text, level),
@@ -94,7 +103,7 @@ const renamer = new Renamer({
     dialog: $("rename-dialog"), form: $("rename-form"), select: $("rename-label"), name: $("rename-name"),
     message: $("rename-msg"), save: $("rename-save"), reset: $("rename-reset"), cancel: $("rename-cancel"),
   },
-  getLearned: () => app.learned,
+  getLearned: learnedObjects,
   log: (text, level) => log.add(text, level),
 });
 
@@ -180,6 +189,7 @@ app.conn.on("state", (state) => {
 
 app.conn.on("closed", ({ code, wasOpen }) => {
   pump.reset();
+  steady.reset();
   app.hello = null;
   app.rematPending = null;
   clearTimeout(app.rematTimer);
@@ -223,6 +233,8 @@ app.conn.on("hello", (m) => {
   app.rematPending = null;
   app.teacher = m.teacher && typeof m.teacher === "object" ? m.teacher : null;
   if (Array.isArray(m.learned)) setLearned(m.learned);
+  app.hasBackground = "background" in m;
+  applyBackground(m.background ?? null);
   applyNames(m.names ?? {});
   setPiState(m.state ?? "idle", m.detail ?? "");
   learner.onHello(m);
@@ -253,6 +265,7 @@ app.conn.on("status", (m) => {
   else if (typeof m.detail === "string") setPiState(app.piState, m.detail);
   if (typeof m.remat === "boolean") confirmRemat(m.remat);
   if (Array.isArray(m.learned)) setLearned(m.learned);
+  if ("background" in m) applyBackground(m.background);
   if (m.names && typeof m.names === "object") applyNames(m.names);
   if (app.teacher && m.teacher && typeof m.teacher === "object") {
     const was = app.teacher.online;
@@ -276,9 +289,12 @@ app.conn.on("learn_progress", (m) => {
 app.conn.on("learn_done", (m) => {
   identifier.onLearnMessage(m);
   const r = learner.onDone(m);
-  if (r.source) setSourceLabel(r.source, r.label);
+  if (r.background && backgroundLabel() === null) applyBackground(r.label); // status 可能晚一點才到
+  if (r.source && !isBackground(r.label)) setSourceLabel(r.source, r.label);
+  else if (r.source && r.source === app.source && r.source.kind !== "camera") setGt(null); // 當成背景了，檔名的答案不算
   if (Array.isArray(m.learned)) setLearned(m.learned);
   else if (Number.isInteger(r.label)) setLearned([...app.learned, r.label]);
+  autoLearn.rearm();
 });
 
 app.conn.on("learn_failed", (m) => {
@@ -299,7 +315,7 @@ app.conn.on("error", (m) => {
     clearTimeout(app.rematTimer);
     renderRemat();
   }
-  if (m.ref === "learn") learner.onError(m);
+  if (m.ref === "learn" || m.ref === "learn_background") learner.onError(m);
   if (m.ref === "rename") renamer.onError(m);
 });
 
@@ -447,13 +463,22 @@ function setLearned(list) {
 
 /** 自訂名稱變了：所有顯示名稱的地方一起更新 */
 function applyNames(names) {
-  if (setCustomNames(names)) {
-    fillLabelSelect($("gt-select"), { emptyText: "不知道" });
-    fillLabelSelect($("learn-label"), { emptyText: "選擇物件…", learned: app.learned });
-    renderClips();
-    learner.onNames();
-  }
+  if (setCustomNames(names)) refreshNames();
   renamer.onNames();
+}
+
+/** 背景是哪個 label 變了：它不是物件，要從選單裡拿掉 */
+function applyBackground(label) {
+  if (!setBackground(label)) return;
+  if (backgroundLabel() === null && app.bgRun?.status === "done") app.bgRun = null;
+  refreshNames();
+}
+
+function refreshNames() {
+  fillLabelSelect($("gt-select"), { emptyText: "不知道" });
+  fillLabelSelect($("learn-label"), { emptyText: "選擇物件…", learned: app.learned });
+  renderClips();
+  learner.onNames();
 }
 
 /** 有沒有 Jetson 老師決定要不要顯示自動標記；有的話，自己選類別收進次要的位置 */
@@ -616,6 +641,7 @@ async function useSource(src) {
   app.source?.destroy();
   app.source = null;
   pump.reset();
+  steady.reset();
   refreshControls();
   $("vf-empty").hidden = true;
   showBusy("載入中…");
@@ -641,9 +667,11 @@ async function useSource(src) {
   $("src-desc").textContent = `${src.name}，${src.describe()}`;
   $("clip-select").title = `${src.name}，${src.describe()}`;
   identifier.clearResult();
+  autoLearn.rearm();
+  if (app.bgRun && app.bgRun !== learner.active) app.bgRun = null;
   // 檔名裡的編號是 CORe50 的；那個位置已經改成別的物件時就不能當正確答案
   const taught = taughtLabel(src.group);
-  const gt = Number.isInteger(taught) ? taught : src.gt !== null && customName(src.gt) === null ? src.gt : null;
+  const gt = Number.isInteger(taught) ? taught : src.gt !== null && customName(src.gt) === null && !isBackground(src.gt) ? src.gt : null;
   setGt(gt);
   src.play();
   refreshControls();
@@ -804,33 +832,69 @@ function pct(p) {
   return Number.isFinite(p) ? `${Math.round(p * 100)}%` : "—";
 }
 
+const steady = new Steady(renderResult);
+
+/** 大字下面那行：接下來可以做什麼，或另一個可能 */
+function resultHint(v) {
+  if (v.kind === "background") return "把東西放到畫面裡";
+  if (v.other) return isBackground(v.other.label) ? "也可能沒有物件" : `也可能是 ${labelName(v.other.label, v.other.name)}`;
+  if (v.kind === "object") return v.unsure && autoLearn.left !== null ? `${autoLearn.left} 秒後再仔細看一次` : "";
+  if (!app.teacher) return "可以用「自己選類別」教它";
+  return autoLearn.left === null ? "按「這是什麼？」教它" : `${autoLearn.left} 秒後自己學`;
+}
+
 function showPrediction(msg, { rtt, frame }) {
   const img = $("sent-img");
   img.src = `data:image/${frame.format};base64,${frame.image}`;
   img.hidden = false;
   $("sent-empty").hidden = true;
-  app.lastResultAt = performance.now();
+  const now = performance.now();
+  if (now - app.lastResultAt > RESULT_GAP_MS) steady.reset();
+  app.lastResultAt = now;
 
   const topk = (Array.isArray(msg.topk) ? msg.topk : []).filter((k) => Number.isInteger(k?.label)).slice(0, 5);
   if (!topk.length) return;
-  const gt = Number.isInteger(frame.gt) ? frame.gt : null;
-  const top = topk[0];
-  $("pred-empty").hidden = true;
-  $("pred-top").hidden = false;
-  $("top1-name").textContent = labelName(top.label, top.name);
-  $("top1-code").textContent = objectCode(top.label);
-  $("top1-prob").textContent = pct(top.prob);
-  const verdict = $("verdict");
-  if (gt === null) {
-    verdict.textContent = "";
-    delete verdict.dataset.ok;
-  } else {
-    const ok = top.label === gt;
-    verdict.dataset.ok = String(ok);
-    verdict.textContent = ok ? "正確" : `答錯，應為 ${labelName(gt)}`;
+  const gt = Number.isInteger(frame.gt) && !isBackground(frame.gt) ? frame.gt : null;
+  const v = judge(topk, msg.gate, backgroundLabel());
+  const ok = score(v, gt, app.learned);
+  if (ok !== null) { // 正確率算每一張，不管大字有沒有跟著換
     app.recent.push(ok);
     if (app.recent.length > 30) app.recent.shift();
   }
+  steady.push({ v, topk, gt, ok });
+
+  $("st-rtt").textContent = `${Math.round(rtt)} ms`;
+  $("st-infer").textContent = Number.isFinite(num(msg.infer_ms)) ? `${Math.round(num(msg.infer_ms))} ms` : "—";
+  const n = app.recent.length;
+  const right = app.recent.filter(Boolean).length;
+  $("st-acc").textContent = n ? `${Math.round((right / n) * 100)}%（${right}/${n}）` : "—";
+}
+
+/** 大字、標記和 top-5。每種情況的行數都一樣，切換時版面才不會跳 */
+function renderResult({ v, topk, gt, ok }) {
+  const isObject = v.kind === "object";
+  $("pred-empty").hidden = true;
+  $("pred-top").hidden = false;
+  $("pred-top").dataset.kind = v.unsure ? "unsure" : v.kind;
+  $("top1-name").textContent = v.kind === "new" ? "沒看過的東西" : v.kind === "background" ? "沒有物件" : labelName(v.top.label, v.top.name);
+  $("top1-prob").textContent = isObject && Number.isFinite(v.top.prob) ? pct(v.top.prob) : "";
+  $("top1-code").textContent = isObject && !v.other ? objectCode(v.top.label) : "";
+  $("top1-unsure").hidden = !v.unsure;
+
+  const verdict = $("verdict");
+  if (ok === null) delete verdict.dataset.ok;
+  else verdict.dataset.ok = String(ok);
+  verdict.textContent = gt === null ? "" : ok === null ? (app.learned.size ? "還沒學過" : "")
+    : ok ? "正確" : v.other ? "答錯" : `答錯，應為 ${labelName(gt)}`;
+  // 大字下面先放最重要的：物件是機率和對錯，其他是接下來可以做什麼
+  const place = (el, row) => el.parentElement !== row && row.append(el);
+  place(verdict, isObject && (ok !== false || v.other) ? $("top1-meta") : $("top1-note"));
+  place($("top1-hint"), isObject ? $("top1-note") : $("top1-meta"));
+
+  $("top1-hint").textContent = resultHint(v);
+  $("top1-hint").title = $("top1-hint").textContent;
+  $("topk-title").textContent = isObject ? "最像的類別" : "學過的裡面最接近的";
+  $("topk").dataset.secondary = String(!isObject);
 
   $("topk").replaceChildren(...topk.map((k) => {
     const li = document.createElement("li");
@@ -839,7 +903,7 @@ function showPrediction(msg, { rtt, frame }) {
     name.className = "k-name";
     name.textContent = labelName(k.label, k.name);
     const code = document.createElement("small");
-    code.textContent = objectCode(k.label);
+    code.textContent = isBackground(k.label) ? "" : objectCode(k.label);
     name.append(code);
     const prob = document.createElement("span");
     prob.className = "k-prob";
@@ -852,12 +916,22 @@ function showPrediction(msg, { rtt, frame }) {
     li.append(name, prob, bar);
     return li;
   }));
+}
 
-  $("st-rtt").textContent = `${Math.round(rtt)} ms`;
-  $("st-infer").textContent = Number.isFinite(num(msg.infer_ms)) ? `${Math.round(num(msg.infer_ms))} ms` : "—";
-  const n = app.recent.length;
-  const ok = app.recent.filter(Boolean).length;
-  $("st-acc").textContent = n ? `${Math.round((ok / n) * 100)}%（${ok}/${n}）` : "—";
+/** 螢幕報讀：答案穩定了才念，而且隔一段時間才念下一個。每 0.25 秒呼叫一次 */
+const spoken = { now: "", since: 0, said: "", at: -Infinity };
+function announceResult() {
+  const now = performance.now();
+  if (!steady.current || now - app.lastResultAt > STALE_MS) return;
+  const text = `${$("top1-name").textContent}${$("top1-unsure").hidden ? "" : "，不確定"}`;
+  if (text !== spoken.now) {
+    spoken.now = text;
+    spoken.since = now;
+  }
+  if (text === spoken.said || now - spoken.since < 1500 || now - spoken.at < 5000) return;
+  spoken.said = text;
+  spoken.at = now;
+  $("pred-live").textContent = text;
 }
 
 // ------------------------------------------------------------------ 學習
@@ -875,9 +949,11 @@ function captureBlocker() {
   return null;
 }
 
+const askBlocker = () => (identifier.asking ? "先回答「這是什麼？」的問題。" : null);
+
 function learnBlocker() {
-  return captureBlocker()
-    ?? (identifier.asking ? "先回答「這是什麼？」的問題。" : $("learn-label").value === "" ? "選擇要學的物件。" : null);
+  return captureBlocker() ?? askBlocker()
+    ?? ($("learn-label").value === "" ? "選擇要學的物件。" : null);
 }
 
 function renderIdentify() {
@@ -894,9 +970,37 @@ function renderIdentify() {
     if ($(id).textContent !== text) $(id).textContent = text;
   }
   $("id-line").dataset.level = m.level ?? "";
-  $("id-rename").hidden = !Number.isInteger(m.renameLabel) || !app.learned.has(m.renameLabel);
+  $("id-rename").hidden = !Number.isInteger(m.renameLabel) || !learnedObjects().has(m.renameLabel);
   $("id-btn").setAttribute("aria-disabled", String(Boolean(blocker)));
   $("id-offline").hidden = !offline || !app.conn.isOpen || identifier.asking; // 詢問的面板自己會說
+}
+
+/** 「拍背景」旁邊那行 → {text, step, level} */
+function backgroundMessage() {
+  const r = app.bgRun;
+  if (r) {
+    if (r.status === "capturing") return { text: "拍背景中…", step: `${r.captured} / ${r.n}` };
+    if (r.status === "sending") return { text: "等待樹莓派開始…" };
+    if (r.status === "running") return { text: "正在記背景…", step: r.phase === "train" ? `${r.step} / ${r.steps}` : "" };
+    if (r.status === "done") return { text: "背景記住了", level: "ok" };
+    return { text: `沒有記住背景：${r.message}`, level: "error" };
+  }
+  if (backgroundLabel() !== null) return { text: "換了地方或光線再拍。" };
+  return { text: "建議先拍：把東西都拿開，再按。" };
+}
+
+function renderBackground() {
+  $("bg-row").hidden = !app.hasBackground;
+  if (!app.hasBackground) return;
+  const m = backgroundMessage();
+  const again = backgroundLabel() !== null;
+  for (const [id, text] of [["bg-btn", again ? "補拍背景" : "拍背景"], ["bg-msg", m.text], ["bg-step", m.step ?? ""]]) {
+    if ($(id).textContent !== text) $(id).textContent = text;
+  }
+  $("bg-line").dataset.level = m.level ?? "";
+  const blocker = captureBlocker() ?? askBlocker();
+  $("bg-btn").setAttribute("aria-disabled", String(Boolean(blocker)));
+  $("bg-btn").title = blocker ?? "";
 }
 
 function learnCount() {
@@ -928,8 +1032,9 @@ function refreshControls() {
   }
   $("learn-label").disabled = learner.busy;
   $("learn-n").disabled = learner.busy;
-  $("rename-btn").disabled = !app.hello || !app.learned.size;
+  $("rename-btn").disabled = !app.hello || !learnedObjects().size;
   renderIdentify();
+  renderBackground();
   renderRemat();
 }
 
@@ -948,13 +1053,59 @@ $("learn-btn").addEventListener("click", async () => {
   }
 });
 
-// 用 aria-disabled 而不是 disabled，按下之後焦點才不會不見
-$("id-btn").addEventListener("click", async () => {
+async function identify(auto) {
   if (!app.teacher || captureBlocker()) return;
   const src = app.source;
   if (src.kind === "camera") showBusy("擷取中，請慢慢轉動物體", true);
   try {
-    await identifier.start({ source: src, size: app.inputSize });
+    await identifier.start({ source: src, size: app.inputSize, auto });
+  } finally {
+    hideBusy();
+    refreshControls();
+  }
+}
+
+// 用 aria-disabled 而不是 disabled，按下之後焦點才不會不見
+$("id-btn").addEventListener("click", () => identify(false));
+
+// 沒看過的東西自己學。只用在攝影機：圖片和影片是拿來量測的，不要自己多學
+const autoLearn = new AutoLearn();
+$("auto-learn").checked = store.get("eai.auto") !== "0";
+$("auto-learn").addEventListener("change", (e) => {
+  store.set("eai.auto", e.target.checked ? "1" : "0");
+  autoLearn.rearm();
+  tickAutoLearn();
+});
+
+function tickAutoLearn() {
+  if (!app.teacher) return;
+  const on = $("auto-learn").checked;
+  const why = !on ? "" : backgroundLabel() === null ? "（先拍背景才會開始）"
+    : app.source && app.source.kind !== "camera" ? "（只用在攝影機）" : "";
+  if ($("auto-note").textContent !== why) $("auto-note").textContent = why;
+  const now = performance.now();
+  const v = now - app.lastResultAt > RESULT_GAP_MS ? null : steady.current?.v;
+  const seen = !v ? null : v.kind === "new" ? "new" : v.unsure ? "unsure" : "clear";
+  const ready = on && !why && app.teacher.online !== false && !document.hidden && app.learned.size < 50
+    && !captureBlocker() && !askBlocker() && !document.querySelector("dialog[open]");
+  const go = autoLearn.tick(seen, ready, now);
+  if (v) {
+    const text = resultHint(v);
+    if ($("top1-hint").textContent !== text) $("top1-hint").textContent = $("top1-hint").title = text;
+  }
+  if (go) {
+    log.add(seen === "new" ? "沒看過的東西，自己開始學" : "一直不確定，再仔細看一次");
+    identify(true);
+  }
+}
+$("bg-btn").addEventListener("click", async () => {
+  if (!app.hasBackground || captureBlocker() || askBlocker()) return;
+  const src = app.source;
+  if (src.kind === "camera") showBusy("拍背景中，畫面裡先不要放東西", true);
+  try {
+    const learning = learner.start({ source: src, n: IDENTIFY_FRAMES, remat: app.remat, size: app.inputSize, background: true });
+    app.bgRun = learner.active;
+    await learning;
   } finally {
     hideBusy();
     refreshControls();
@@ -994,7 +1145,7 @@ $("export-csv").addEventListener("click", () => {
     lines.push([
       new Date(s.t).toISOString(), s.t, s.mem, s.memPeak, s.temp, s.mhz, s.cpu, s.throttled,
       r?.seq, r ? r.remat : null, r && r.label !== null ? objectCode(r.label) : null,
-      r && r.label !== null ? labelName(r.label, r.name) : null,
+      r && r.label !== null ? labelName(r.label, r.name) : r?.name,
     ].map(csvCell).join(","));
   }
   download(`eai-memory-${stamp()}.csv`, `${lines.join("\n")}\n`, "text/csv");
@@ -1027,7 +1178,12 @@ setInterval(() => {
   renderConn();
   renderPiState();
   if (learner.busy) learner.render();
-  else renderIdentify();
+  else {
+    renderIdentify();
+    renderBackground();
+  }
+  tickAutoLearn();
+  announceResult();
   const age = performance.now() - app.lastResultAt;
   $("predict-panel").dataset.stale = String(Number.isFinite(age) && age > STALE_MS);
   $("pred-age").textContent = Number.isFinite(age) ? (age < 1000 ? "剛剛更新" : `${Math.round(age / 1000)} 秒前`) : "";
