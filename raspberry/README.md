@@ -44,7 +44,7 @@ server 會印出 WebSocket 位址，例如 `ws://172.20.10.2:8765/`。網頁在�
 ## 怎麼做的
 
 - **辨識**：server 把 PNG / JPEG 解碼成 uint8 128×128 交給 worker。worker 做 `core50.normalize()` → 凍結段 → 可訓練段 → softmax，回傳前 5 名。學習或載入中收到的 `frame` 一律回 `skipped: "busy"`。
-- **Learn mode**：和 `src.cl.LatentReplay` 相同：新的 latent，加上從 replay buffer 抽的最多 300 筆舊 latent；batch 64、2 epochs、SGD momentum 0.9、FP16 buffer 1500 筆。每步固定 64 筆，最後一批從這次的資料隨機補滿，符合 Rockmate 排程的輸入形狀。buffer 有 300 筆以上時，一次是 12 步。
+- **Learn mode**：和 `src.cl.LatentReplay` 相同：新的 latent，加上從 replay buffer 抽的最多 300 筆舊 latent；batch 64、2 epochs、SGD momentum 0.9、FP16 buffer 1500 筆。每步固定 64 筆，最後一批從這次的資料隨機補滿，符合 Rockmate 排程的輸入形狀。buffer 有 300 筆以上時，一次是 12 步；物件還少時，第二個物件起至少跑 8 步（`worker.py` 的 `MIN_STEPS`）。和 `src.cl` 不同的是，交叉熵和辨識都只看學過的類別，不然學第一個物件時會把其他類別壓得很低，後面的物件學不好。
 - **remat**：worker 啟動時載入 Rockmate 排程。切換 remat 只是改訓練時用哪個 forward，參數和 optimizer 共用，所以切換是立即的。
 - **記憶體**：`mem_mib` 是 worker cgroup 的 `memory.current`，每 0.1 s 取樣，送出這段期間的最大值。`peak_mib` 是學習期間的最大值；cgroup 的 `memory.peak` 在這段期間變高的話，也算進去。
 - **OOM**：讀 cgroup `memory.events` 的 `oom_kill`，或 worker 被 SIGKILL 結束，就送 `learn_failed`（`reason: "oom"`），再重啟 worker（`status: loading`），從 `state/` 恢復。2 分鐘內結束超過 3 次就停在 `error`。

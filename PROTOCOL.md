@@ -120,7 +120,7 @@ client                                   樹莓派
 ```
 
 - `id`：照抄 `frame` 的 `id`。
-- `topk`：機率由大到小，最多 5 個。`label` 是物件編號 0–49（o1–o50），和 `src/core50.py` 相同；可以另外附 `name`，否則 client 用 CORe50 的類別名稱。
+- `topk`：機率由大到小，最多 5 個，只有學過的類別（還沒學過任何物件時才會有其他類別）。`label` 是物件編號 0–49（o1–o50），和 `src/core50.py` 相同；可以另外附 `name`，否則 client 用 CORe50 的類別名稱。
 - `infer_ms`：樹莓派上的推論時間（凍結段加可訓練段），不含網路。
 - 忙碌時不用推論，直接回 `{"type": "prediction", "id": 7, "skipped": "busy"}`，client 會等一下再送。
 
@@ -131,7 +131,7 @@ client                                   樹莓派
 ```
 
 - `phase`：`encode`（凍結段把新影像算成 latent）或 `train`（訓練可訓練段）。
-- `step`：已經**完成**幾步，`steps`：總步數。開始訓練時送一則 `step: 0`，之後每做完一步送一則。`encode` 時兩者可以是已經算好的張數和總張數。Learn mode 是 60 張新的加 300 筆 replay、batch 64、2 epochs，所以 `steps` 是 12。
+- `step`：已經**完成**幾步，`steps`：總步數。開始訓練時送一則 `step: 0`，之後每做完一步送一則。`encode` 時兩者可以是已經算好的張數和總張數。Learn mode 是 60 張新的加 300 筆 replay、batch 64、2 epochs，所以 `steps` 是 12；replay 還不到 300 筆時會比較少（第一個物件 2 步，之後至少 8 步）。
 - `elapsed_s`：從收到 `learn` 開始算的秒數。
 - `loss` 可以省略。也可以附上 `label`、`remat`，同時連著的其他 client 才知道在學什麼。
 
