@@ -1,7 +1,7 @@
 // 自動標記：按一下「這是什麼？」，擷取畫面送 identify，依樹莓派回的 proposal 決定直接學、確認或詢問。
 // 流程見 ../../PROTOCOL.md「自動標記」。名稱是使用者輸入的，一律用 textContent，不要用 innerHTML。
 
-import { labelName, objectCode } from "./core50.js";
+import { isBackground, labelName, objectCode } from "./core50.js";
 
 export const IDENTIFY_FRAMES = 60;
 export const NAME_MAX = 24;
@@ -52,11 +52,13 @@ export class Identifier {
 
   // ---------------------------------------------------------------- 使用者的動作
 
-  async start({ source, size }) {
+  /** auto：不是使用者按的（autolearn.js），結果是學過的或背景時不跳出來問 */
+  async start({ source, size, auto = false }) {
     if (this.learner.busy) return;
     if (this.asking) this._cancelOpen();
     const run = this.learner.beginDraft(this.getRemat());
     run.source = source;
+    run.auto = auto;
     this.run = run;
     this.result = null;
     const frames = await this.learner.capture(run, source, IDENTIFY_FRAMES, size);
@@ -87,7 +89,7 @@ export class Identifier {
     run.remat = this.getRemat();
     run.status = "confirming";
     this.learner.active = run;
-    this.log(label === null ? `新物件，取名為 ${run.name}` : `再學一次 ${labelName(label)}`);
+    this.log(label === null ? `新物件，取名為 ${run.name}` : isBackground(label) ? "補拍背景" : `再學一次 ${labelName(label)}`);
     this._closePanel();
     this._setTimer(CONFIRM_TIMEOUT_MS, () => this._end("樹莓派沒有開始學習，請再試一次。", "error"));
     this.learner.render();
@@ -129,13 +131,20 @@ export class Identifier {
     };
     p.decision = m.decision === "known" && !p.candidates.length ? "unsure" : m.decision;
     if (!p.name) p.name = "新物件";
+    if (run.auto && p.decision === "known") {
+      const { label } = p.candidates[0];
+      this.conn.send({ type: "confirm", run: run.id, action: "cancel" });
+      this._end(isBackground(label) ? "看起來只有背景，沒有學習。" : `這是 ${this._candName(p.candidates[0])}，已經學過了。`);
+      return;
+    }
     this.proposal = p;
     this.expiresAt = Date.now() + (Number.isFinite(m.expires_s) ? m.expires_s : EXPIRE_DEFAULT_S) * 1000;
     run.status = "asking";
     if (this.learner.active === run) this.learner.active = null;
     this._clearTimers();
-    this._openPanel(p.decision === "known" ? "known" : "ask");
-    this.log(p.decision === "known" ? `這是 ${this._candName(p.candidates[0])}` : p.teacher ? "不確定這是什麼，等你回答" : "Jetson 連不上，等你取名");
+    const onlyBackground = p.decision === "known" && isBackground(p.candidates[0].label);
+    this._openPanel(onlyBackground ? "background" : p.decision === "known" ? "known" : "ask");
+    this.log(onlyBackground ? "看起來只有背景，等你回答" : p.decision === "known" ? `這是 ${this._candName(p.candidates[0])}` : p.teacher ? "不確定這是什麼，等你回答" : "Jetson 連不上，等你取名");
     this.learner.render();
   }
 
@@ -291,31 +300,38 @@ export class Identifier {
     return labelName(c.label, c.name);
   }
 
-  /** view：known（就是它，要不要再學）、ask（哪一個舊的，或新的） */
+  /** view：known（就是它，要不要再學）、ask（哪一個舊的，或新的）、background（只看到背景：其實有新物件，或補進背景） */
   _openPanel(view) {
     const el = this.els;
     const p = this.proposal;
     this.view = view;
     const known = view === "known";
-    const denied = p.decision === "known" && !known; // 使用者說不是第一個
+    const bg = view === "background";
+    const denied = p.decision === "known" && !known; // 使用者說不是第一個，或第一個是背景
     const cands = denied ? p.candidates.slice(1) : p.candidates;
     const canNew = p.label !== null;
     const learned = [...this.getLearned()].filter((l) => !p.candidates.some((c) => c.label === l)).sort((a, b) => a - b);
 
     setText(el.title, known ? `這是 ${this._candName(p.candidates[0])}`
+      : bg ? "看起來只有背景"
       : denied ? "那是什麼？"
         : p.decision === "new" ? "沒看過的物件，要叫什麼？"
           : p.teacher ? "不太確定，這是哪一個？" : "Jetson 連不上，請告訴我這是什麼");
     const note = known ? ""
       : !canNew ? "50 個位置都用完了，只能選學過的物件再學一次。"
+        : bg ? "如果有東西，幫它取個名字就能學。"
         : p.teacher ? "" : "一樣可以學，只是要自己取名。";
     setText(el.note, note);
     el.note.hidden = !note;
 
-    el.knownRow.hidden = !known;
+    el.panel.dataset.view = view;
+    el.knownRow.hidden = !known && !bg;
+    el.notThis.hidden = bg;
+    setText(el.relearn, bg ? "沒有東西，補進背景" : "再學一次");
+    setText(el.nameLabel, bg ? "有東西，是新物件，名稱" : "新物件的名稱");
     setText(el.cancel, known ? "對，不用再學" : "取消");
 
-    el.oldBox.hidden = known || (!cands.length && !learned.length);
+    el.oldBox.hidden = known || (bg && canNew) || (!cands.length && !learned.length);
     el.cands.hidden = !cands.length;
     el.cands.replaceChildren(...cands.map((c) => {
       const b = document.createElement("button");
@@ -441,10 +457,11 @@ export class Identifier {
     const name = labelName(r.label, r.name);
     if (r.status === "running") {
       return {
-        text: r.isNew ? `新物件，取名為 ${name}，學習中` : `再學一次 ${name}，學習中`,
+        text: r.isNew ? `新物件，取名為 ${name}，學習中` : isBackground(r.label) ? "補拍背景，學習中" : `再學一次 ${name}，學習中`,
         step: r.phase === "train" ? `${r.step} / ${r.steps}` : "",
       };
     }
+    if (r.status === "done" && isBackground(r.label)) return { text: "背景記住了", level: "ok" };
     if (r.status === "done") return { text: `學會了 ${name}`, level: "ok", renameLabel: r.label };
     return { text: `沒有學會 ${name}：${r.message}`, level: "error" };
   }

@@ -109,38 +109,50 @@
           <span class="id-step" id="id-step"></span>
           <button type="button" class="btn small" id="id-rename" hidden>改名</button>
         </p>
+        <label class="check" id="auto-row"><input type="checkbox" id="auto-learn" aria-describedby="auto-note"> 沒看過的東西自己學 <span class="auto-note" id="auto-note"></span></label>
         <p class="id-offline" id="id-offline" role="status" hidden>Jetson 連不上。還是可以學，但要自己取名。</p>
 
-        <section class="ask" id="ask" aria-labelledby="ask-title" hidden>
-          <h3 id="ask-title" tabindex="-1"></h3>
-          <p class="ask-note" id="ask-note"></p>
-          <div class="ask-row" id="ask-known">
-            <button type="button" class="btn" id="ask-relearn" data-learn>再學一次</button>
-            <button type="button" class="btn" id="ask-not">不是，是別的物件</button>
-          </div>
-          <div class="ask-old" id="ask-old" role="group" aria-labelledby="ask-old-label">
-            <p class="ask-label" id="ask-old-label">學過的物件，再學一次</p>
-            <div class="ask-cands" id="ask-cands"></div>
-            <div class="ask-row" id="ask-other-row">
-              <select id="ask-other" class="ask-select" aria-label="學過的物件"></select>
-              <button type="button" class="btn" id="ask-other-go" data-learn>再學一次</button>
-            </div>
-          </div>
-          <form class="ask-new" id="ask-new" novalidate>
-            <label class="field">
-              <span>新物件的名稱</span>
-              <input type="text" id="ask-name" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-describedby="ask-name-err">
-            </label>
-            <p class="field-err" id="ask-name-err" role="alert" hidden></p>
-            <div class="chips" id="ask-chips" role="group" aria-label="Jetson 建議的名稱"></div>
-            <button type="submit" class="btn primary" data-learn>學成新物件</button>
-          </form>
-          <div class="ask-foot">
-            <span class="ask-expire" id="ask-expire"></span>
-            <span class="sr-only" id="ask-expire-live" role="status"></span>
-            <button type="button" class="btn" id="ask-cancel">取消</button>
-          </div>
-        </section>
+      </div>
+
+      <!-- 背景：hello 有 background 時才顯示 -->
+      <div class="bg-row" id="bg-row" hidden>
+        <button type="button" class="btn" id="bg-btn" aria-describedby="bg-msg">拍背景</button>
+        <p class="bg-line" id="bg-line"><span id="bg-msg" role="status"></span> <span class="id-step" id="bg-step"></span></p>
+      </div>
+    </section>
+
+   </div>
+
+   <div class="col">
+    <!-- Jetson 問使用者：寬螢幕時暫時取代「學習新物件」的位置 -->
+    <section class="panel ask" id="ask" aria-labelledby="ask-title" hidden>
+      <h3 id="ask-title" tabindex="-1"></h3>
+      <p class="ask-note" id="ask-note"></p>
+      <div class="ask-row" id="ask-known">
+        <button type="button" class="btn" id="ask-relearn" data-learn>再學一次</button>
+        <button type="button" class="btn" id="ask-not">不是，是別的物件</button>
+      </div>
+      <div class="ask-old" id="ask-old" role="group" aria-labelledby="ask-old-label">
+        <p class="ask-label" id="ask-old-label">學過的物件，再學一次</p>
+        <div class="ask-cands" id="ask-cands"></div>
+        <div class="ask-row" id="ask-other-row">
+          <select id="ask-other" class="ask-select" aria-label="學過的物件"></select>
+          <button type="button" class="btn" id="ask-other-go" data-learn>再學一次</button>
+        </div>
+      </div>
+      <form class="ask-new" id="ask-new" novalidate>
+        <label class="field">
+          <span id="ask-name-label">新物件的名稱</span>
+          <input type="text" id="ask-name" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-describedby="ask-name-err">
+        </label>
+        <p class="field-err" id="ask-name-err" role="alert" hidden></p>
+        <div class="chips" id="ask-chips" role="group" aria-label="Jetson 建議的名稱"></div>
+        <button type="submit" class="btn primary" data-learn>學成新物件</button>
+      </form>
+      <div class="ask-foot">
+        <span class="ask-expire" id="ask-expire"></span>
+        <span class="sr-only" id="ask-expire-live" role="status"></span>
+        <button type="button" class="btn" id="ask-cancel">取消</button>
       </div>
     </section>
 
@@ -161,76 +173,26 @@
           <div id="pred-top" hidden>
             <div class="top1">
               <span class="top1-name" id="top1-name"></span>
-              <span class="top1-code" id="top1-code"></span>
             </div>
-            <div class="top1-meta">
+            <div class="top1-meta" id="top1-meta">
               <span class="top1-prob" id="top1-prob"></span>
+              <span class="top1-code" id="top1-code"></span>
+              <span class="verdict" id="top1-unsure" data-ok="unsure" hidden>不確定</span>
               <span class="verdict" id="verdict"></span>
             </div>
+            <div class="top1-note" id="top1-note"><span id="top1-hint"></span></div>
+            <p class="topk-title" id="topk-title"></p>
           </div>
-          <ol class="topk" id="topk"></ol>
+          <p class="sr-only" id="pred-live" role="status"></p>
+          <ol class="topk" id="topk" aria-labelledby="topk-title"></ol>
         </div>
       </div>
       <dl class="pred-stats">
         <div title="送出畫面到收到結果"><dt>來回</dt><dd id="st-rtt">—</dd></div>
         <div title="樹莓派上的推論時間"><dt>推論</dt><dd id="st-infer">—</dd></div>
         <div><dt>速度</dt><dd id="st-fps">—</dd></div>
-        <div title="最近 30 張有正確答案的畫面"><dt>正確率</dt><dd id="st-acc">—</dd></div>
+        <div title="最近 30 張有正確答案的畫面。還沒學過的物件，回答「沒看過」時不計"><dt>正確率</dt><dd id="st-acc">—</dd></div>
       </dl>
-    </section>
-   </div>
-
-   <div class="col">
-    <!-- 記憶體 -->
-    <section class="panel recorder" aria-labelledby="h-mem">
-      <div class="panel-head">
-        <h2 id="h-mem">記憶體使用量</h2>
-        <dl class="readouts">
-          <div><dt>目前</dt><dd><b id="mem-now">—</b> MiB</dd></div>
-          <div><dt>視窗內峰值</dt><dd><b id="mem-peak">—</b> MiB</dd></div>
-          <div><dt>上限</dt><dd><b id="mem-limit">1024</b> MiB</dd></div>
-        </dl>
-        <div class="seg" role="group" aria-label="時間範圍">
-          <button type="button" data-win="60000">1 分</button>
-          <button type="button" data-win="300000" aria-pressed="true">5 分</button>
-          <button type="button" data-win="900000">15 分</button>
-          <button type="button" data-win="0">全部</button>
-        </div>
-      </div>
-      <div class="chart-wrap">
-        <canvas id="mem-chart" role="img" aria-label="記憶體使用量曲線，紅線是上限"></canvas>
-        <div class="tip" id="mem-tip" hidden>
-          <div data-k="time"></div>
-          <dl>
-            <div><dt>記憶體</dt><dd data-k="mem"></dd></div>
-            <div><dt>溫度</dt><dd data-k="temp"></dd></div>
-            <div><dt>時脈</dt><dd data-k="mhz"></dd></div>
-          </dl>
-        </div>
-        <p class="chart-note" id="chart-note" hidden></p>
-      </div>
-    </section>
-
-    <!-- 溫度、時脈、狀態 -->
-    <section class="meters" aria-label="樹莓派狀態">
-      <div class="meter" id="meter-temp">
-        <div class="meter-label">溫度</div>
-        <div class="meter-value"><b id="temp-val">—</b><span>°C</span></div>
-        <canvas class="spark" id="temp-spark" aria-hidden="true"></canvas>
-        <div class="meter-hint">80 °C 開始降頻</div>
-      </div>
-      <div class="meter" id="meter-clock">
-        <div class="meter-label">ARM 時脈</div>
-        <div class="meter-value"><b id="clock-val">—</b><span>MHz</span></div>
-        <canvas class="spark" id="clock-spark" aria-hidden="true"></canvas>
-        <div class="meter-hint" id="clock-hint">閒置時降到 600 MHz 是正常的</div>
-      </div>
-      <div class="meter" id="meter-state">
-        <div class="meter-label">樹莓派狀態</div>
-        <div class="meter-value state"><b id="pi-state">—</b></div>
-        <div class="meter-sub" id="pi-detail"></div>
-        <ul class="flags" id="throttle-flags" aria-label="降頻與電壓"></ul>
-      </div>
     </section>
 
     <!-- 學習 -->
@@ -296,6 +258,61 @@
         </div>
       </div>
     </section>
+   </div>
+
+   <div class="col">
+    <!-- 記憶體 -->
+    <section class="panel recorder" aria-labelledby="h-mem">
+      <div class="panel-head">
+        <h2 id="h-mem">記憶體使用量</h2>
+        <dl class="readouts">
+          <div><dt>目前</dt><dd><b id="mem-now">—</b> MiB</dd></div>
+          <div><dt>視窗內峰值</dt><dd><b id="mem-peak">—</b> MiB</dd></div>
+          <div><dt>上限</dt><dd><b id="mem-limit">1024</b> MiB</dd></div>
+        </dl>
+        <div class="seg" role="group" aria-label="時間範圍">
+          <button type="button" data-win="60000">1 分</button>
+          <button type="button" data-win="300000" aria-pressed="true">5 分</button>
+          <button type="button" data-win="900000">15 分</button>
+          <button type="button" data-win="0">全部</button>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="mem-chart" role="img" aria-label="記憶體使用量曲線，紅線是上限"></canvas>
+        <div class="tip" id="mem-tip" hidden>
+          <div data-k="time"></div>
+          <dl>
+            <div><dt>記憶體</dt><dd data-k="mem"></dd></div>
+            <div><dt>溫度</dt><dd data-k="temp"></dd></div>
+            <div><dt>時脈</dt><dd data-k="mhz"></dd></div>
+          </dl>
+        </div>
+        <p class="chart-note" id="chart-note" hidden></p>
+      </div>
+    </section>
+
+    <!-- 溫度、時脈、狀態 -->
+    <section class="meters" aria-label="樹莓派狀態">
+      <div class="meter" id="meter-temp">
+        <div class="meter-label">溫度</div>
+        <div class="meter-value"><b id="temp-val">—</b><span>°C</span></div>
+        <canvas class="spark" id="temp-spark" aria-hidden="true"></canvas>
+        <div class="meter-hint">80 °C 開始降頻</div>
+      </div>
+      <div class="meter" id="meter-clock">
+        <div class="meter-label">ARM 時脈</div>
+        <div class="meter-value"><b id="clock-val">—</b><span>MHz</span></div>
+        <canvas class="spark" id="clock-spark" aria-hidden="true"></canvas>
+        <div class="meter-hint" id="clock-hint">閒置時降到 600 MHz 是正常的</div>
+      </div>
+      <div class="meter" id="meter-state">
+        <div class="meter-label">樹莓派狀態</div>
+        <div class="meter-value state"><b id="pi-state">—</b></div>
+        <div class="meter-sub" id="pi-detail"></div>
+        <ul class="flags" id="throttle-flags" aria-label="降頻與電壓"></ul>
+      </div>
+    </section>
+
    </div>
   </main>
 

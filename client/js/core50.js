@@ -8,6 +8,8 @@ export const CATEGORIES = [
   "眼鏡", "球", "麥克筆", "杯子", "遙控器",
 ];
 
+export const BACKGROUND_NAME = "背景";
+
 // 自訂名稱（樹莓派 hello、status 的 names），整頁共用一份
 let customNames = new Map();
 
@@ -22,12 +24,32 @@ export function setCustomNames(names) {
   return !same;
 }
 
+/** 「沒有物件」的類別（樹莓派 hello、status 的 background），還沒學過是 null。它不是物件，選單裡不列 */
+let background = null;
+
+/** 有變才回傳 true */
+export function setBackground(label) {
+  const next = Number.isInteger(label) ? label : null;
+  const changed = next !== background;
+  background = next;
+  return changed;
+}
+
+export function backgroundLabel() {
+  return background;
+}
+
+export function isBackground(label) {
+  return background !== null && label === background;
+}
+
 export function customName(label) {
   return customNames.get(label) ?? null;
 }
 
 /** 標籤 → 「剪刀 #2」；依序用：樹莓派這次給的 name、自訂名稱、CORe50 的名稱 */
 export function labelName(label, piName) {
+  if (isBackground(label)) return BACKGROUND_NAME;
   return piName || customNames.get(label) || defaultName(label);
 }
 
@@ -96,9 +118,10 @@ export function fillLabelSelect(select, { emptyText = null, learned = null } = {
     select.append(g);
   };
   // 自己取名的不一定屬於那個位置原本的類別，另外放一組
-  group("自訂名稱", [...customNames.keys()].filter((l) => l < NUM_CLASSES).sort((a, b) => a - b));
+  group("自訂名稱", [...customNames.keys()].filter((l) => l < NUM_CLASSES && !isBackground(l)).sort((a, b) => a - b));
   CATEGORIES.forEach((cat, c) => {
-    group(cat, [0, 1, 2, 3, 4].map((i) => c * 5 + i).filter((l) => !customNames.has(l)));
+    group(cat, [0, 1, 2, 3, 4].map((i) => c * 5 + i).filter((l) => !customNames.has(l) && !isBackground(l)));
   });
   select.value = keep;
+  if (select.selectedIndex < 0 && emptyText !== null) select.value = ""; // 原本選的變成背景了
 }

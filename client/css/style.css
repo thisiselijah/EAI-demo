@@ -1,5 +1,5 @@
 /* EAI Demo client
-   概念：兩支筆的記錄器。記憶體曲線是唯一的主角，用格線紙和藍、紅兩色墨水；其他地方保持安靜。
+   概念：兩支筆的記錄器。記憶體曲線用格線紙和藍、紅兩色墨水；其他地方保持安靜。
    字型：B612（為駕駛艙螢幕設計，數字等寬，投影時遠處也好讀），中文用系統字型。 */
 
 @font-face {
@@ -324,11 +324,11 @@ code {
 
 /* ------------------------------------------------------------------ 版面 */
 
-/* 兩欄各自排：左邊輸入和辨識結果，右邊記憶體、儀表、學習。多出來的高度給記憶體曲線 */
+/* 窄螢幕由上往下排；寬螢幕的三欄在檔案最後面 */
 .layout {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--gap);
   padding: var(--gap) 16px;
 }
@@ -338,14 +338,6 @@ code {
   flex-direction: column;
   gap: var(--gap);
   min-width: 0;
-}
-
-.predict {
-  flex: 1 0 auto;
-}
-
-.recorder {
-  flex: 1 0 auto;
 }
 
 .panel {
@@ -513,8 +505,7 @@ code {
 .viewfinder {
   position: relative;
   aspect-ratio: 1;
-  /* 螢幕矮的時候（例如 1280×800 的投影機）縮小，讓整頁不用捲動 */
-  width: min(100%, max(240px, calc(100vh - 640px)));
+  width: min(100%, 420px);
   margin: 0 auto;
   background: var(--viewfinder);
   border-radius: 6px;
@@ -646,6 +637,15 @@ code {
   margin-left: auto;
 }
 
+#auto-row {
+  align-self: start;
+  height: auto;
+}
+
+.auto-note {
+  color: var(--ink-2);
+}
+
 .id-offline {
   font-size: var(--fs-sm);
   color: var(--amber-text);
@@ -655,9 +655,7 @@ code {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px 14px;
   border: 2px solid var(--ink);
-  border-radius: var(--r-panel);
 }
 
 .ask h3 {
@@ -793,6 +791,38 @@ code {
   font-weight: 700;
 }
 
+.ask[data-view="background"] .ask-new:not([hidden]) {
+  padding-top: 10px;
+  border-top: 1px solid var(--grid-major);
+}
+
+.bg-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bg-row .btn {
+  flex: none;
+}
+
+.bg-line {
+  min-width: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.35;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.bg-line[data-level="ok"] {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.bg-line[data-level="error"] {
+  color: var(--red);
+}
+
 /* ------------------------------------------------------------------ 預測 */
 
 .pred-body {
@@ -849,12 +879,43 @@ code {
   color: var(--ink-2);
 }
 
-.top1-meta {
+/* 每種情況都是：大字、一行標記、一行說明。沒有內容也留著高度，切換時才不會跳 */
+.top1-meta,
+.top1-note {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin: 0 0 6px;
-  flex-wrap: wrap;
+  gap: 8px;
+  height: 28px;
+  white-space: nowrap;
+}
+
+.top1-note {
+  height: 24px;
+}
+
+.top1-prob:empty,
+.top1-code:empty,
+#top1-hint:empty {
+  display: none;
+}
+
+#top1-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--fs-sm);
+}
+
+#pred-top[data-kind="unsure"] .top1-name,
+#pred-top[data-kind="unsure"] .top1-prob,
+#pred-top[data-kind="background"] .top1-name {
+  color: var(--ink-2);
+}
+
+.topk-title {
+  margin-top: 4px;
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
 }
 
 .top1-prob {
@@ -872,7 +933,29 @@ code {
   border-radius: 999px;
 }
 
-.verdict:empty {
+.verdict:empty,
+.verdict[hidden] {
+  display: none;
+}
+
+.verdict:not([data-ok]) {
+  color: var(--ink-2);
+  background: var(--paper);
+}
+
+.verdict[data-ok="unsure"] {
+  color: var(--amber-text);
+  background: var(--amber-wash);
+}
+
+.top1-note .verdict {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.top1-note .verdict:empty {
   display: none;
 }
 
@@ -925,6 +1008,14 @@ code {
   color: var(--ink-3);
   font-size: var(--fs-xs);
   margin-left: 4px;
+}
+
+.topk[data-secondary="true"] {
+  color: var(--ink-2);
+}
+
+.topk[data-secondary="true"] .k-bar i {
+  opacity: 0.3;
 }
 
 .topk .k-prob {
@@ -1038,7 +1129,7 @@ code {
 .chart-wrap {
   position: relative;
   flex: 1 1 auto;
-  min-height: clamp(220px, calc(100vh - 640px), 520px);
+  min-height: 220px;
 }
 
 .chart-wrap canvas {
@@ -1605,14 +1696,6 @@ td small {
 }
 
 @media (max-width: 1100px) {
-  .layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .viewfinder {
-    width: min(100%, 420px);
-  }
-
   .device {
     margin-left: 0;
   }
@@ -1675,6 +1758,244 @@ td small {
 
   .chart-wrap {
     min-height: 260px;
+  }
+}
+
+@media (max-width: 360px) {
+  .pred-body {
+    grid-template-columns: 72px minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .sent img,
+  .sent-empty {
+    width: 72px;
+    height: 72px;
+  }
+
+  .top1-meta {
+    gap: 5px;
+  }
+
+  #pred-top[data-kind="unsure"] .top1-code {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------------ 寬螢幕：三欄，一頁看完 */
+
+/* 輸入｜辨識結果、學習｜記憶體、儀表。整頁剛好一個視窗高，放不下的在各欄裡面捲 */
+@media (min-width: 1101px) {
+  body {
+    height: 100vh;
+    min-height: 600px;
+  }
+
+  .topbar,
+  .log {
+    flex: none;
+  }
+
+  .topbar {
+    padding-block: 7px;
+  }
+
+  .layout {
+    min-height: 0;
+    grid-template-columns: clamp(290px, 27vw, 460px) minmax(0, 1fr) clamp(264px, 23vw, 400px);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .col {
+    position: relative; /* 給 .sr-only 定位，不然會撐高整頁 */
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .input {
+    flex: 1 0 auto;
+  }
+
+  /* 取景框吃掉剩下的高度，畫面在裡面置中 */
+  .viewfinder {
+    flex: 1 1 150px;
+    aspect-ratio: auto;
+    width: 100%;
+    max-height: 460px;
+  }
+
+  .predict {
+    order: -1;
+    flex: none;
+  }
+
+  .ask {
+    flex: none;
+    gap: 8px;
+  }
+
+  .ask-note {
+    margin-top: -4px;
+  }
+
+  .ask-cands {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  }
+
+  .ask:not([hidden]) ~ .learn {
+    display: none;
+  }
+
+  .learn {
+    flex: 1 1 0;
+    min-height: 200px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .learn-body {
+    flex: 1;
+    min-height: 0;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 10px 20px;
+  }
+
+  .runs {
+    grid-column: 1 / -1;
+    align-self: stretch;
+    min-height: 0;
+  }
+
+  .table-wrap {
+    max-height: none;
+    min-height: 0;
+  }
+
+  /* 記憶體：小張的圖，數字在上面 */
+  .recorder {
+    flex: 1 0 auto;
+    max-height: 340px;
+    padding-inline: 12px;
+  }
+
+  .recorder .panel-head {
+    gap: 6px 10px;
+    margin-bottom: 4px;
+  }
+
+  .recorder .seg {
+    margin-left: auto;
+  }
+
+  .recorder .seg button {
+    padding-inline: 7px;
+  }
+
+  .recorder .readouts {
+    order: 1;
+    width: 100%;
+    margin: 0;
+    gap: 6px;
+    justify-content: space-between;
+  }
+
+  .recorder .readouts div {
+    gap: 4px;
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+  }
+
+  /* 上限在圖上有紅線和數字 */
+  .recorder .readouts div:last-child {
+    display: none;
+  }
+
+  .recorder .readouts b {
+    font-size: var(--fs-md);
+  }
+
+  .chart-wrap {
+    min-height: 140px;
+  }
+
+  .meters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .meter {
+    padding: 8px 12px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "label" "value" "spark" "hint";
+  }
+
+  .meter-value b {
+    font-size: var(--fs-xl);
+  }
+
+  .meter-value.state b {
+    font-size: var(--fs-lg);
+  }
+
+  .spark {
+    height: 24px;
+  }
+
+  #meter-state {
+    order: -1;
+    grid-column: 1 / -1;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: "label value" "sub sub" "flags flags";
+    align-items: baseline;
+  }
+}
+
+/* 矮的視窗（筆電的瀏覽器）：先省掉說明文字和送出畫面的大小 */
+@media (min-width: 1101px) and (max-height: 760px) {
+  .brand p,
+  .meter-hint {
+    display: none;
+  }
+
+  .panel {
+    padding-block: 8px 10px;
+  }
+
+  .input {
+    gap: 7px;
+  }
+
+  .pred-body {
+    grid-template-columns: 96px minmax(0, 1fr);
+  }
+
+  .sent img,
+  .sent-empty {
+    width: 96px;
+    height: 96px;
+  }
+}
+
+/* 詢問時先收起機率排行，讓問題整個看得到 */
+@media (min-width: 1101px) and (max-height: 860px) {
+  .ask:not([hidden]) ~ .predict :is(.topk, .topk-title) {
+    display: none;
+  }
+}
+
+@media (min-width: 1101px) and (max-height: 700px) {
+  .topk li:nth-child(n + 4) {
+    display: none;
+  }
+
+  .ask:not([hidden]) ~ .predict :is(.sent img, .sent-empty) {
+    width: 72px;
+    height: 72px;
+  }
+
+  .ask:not([hidden]) ~ .predict figcaption {
+    display: none;
   }
 }
 
