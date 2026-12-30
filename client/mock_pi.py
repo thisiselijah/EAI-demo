@@ -24,6 +24,7 @@ remat 關掉時，預設模擬 cgroup（MemoryMax=1G）把訓練程序 OOM kill�
   uv run client/mock_pi.py --decide unsure      # 自動標記每次都要問；也可以是 new、known
   uv run client/mock_pi.py --teacher-offline    # Jetson 連不上
   uv run client/mock_pi.py --no-teacher         # 沒有自動標記的樹莓派
+  uv run client/mock_pi.py --gate new           # 每張都說沒看過；也可以是 known、unsure、background、mismatch、off
 然後開 http://localhost:8000
 
 樹莓派端可以從這個檔案改起：把 Sim 裡模擬的部分（_learn、predict、_decide、sampler 量到的數值）換成真的模型和量測，
@@ -63,6 +64,10 @@ CATEGORIES = ["插頭轉接器", "手機", "剪刀", "燈泡", "罐子", "眼鏡
 NOUNS = [("cup", "杯子"), ("bowl", "碗"), ("bottle", "瓶子"), ("stapler", "釘書機"), ("mouse", "滑鼠"),
          ("toy car", "玩具車"), ("notebook", "筆記本"), ("keyring", "鑰匙圈"), ("wallet", "錢包")]
 NAME_MAX = 24
+BACKGROUND = "背景"
+GATE_EVERY_S = 0.6  # 每隔多久比對一次（不受 --speed 影響）
+GATE_FRAMES = 5  # 平均最近幾張
+GATE_MIN_NEW = 3  # 至少看幾張才說沒看過
 
 
 def label_name(label: int) -> str:
@@ -122,7 +127,14 @@ class Sim:
         self.pending = None  # 等使用者回答的 proposal：{run, ws, n, seen, label, name, timer}
         self.seen: dict = {}  # label → 學過的畫面；同一批畫面再來一次就認得
         self.asked = 0
-        self.last_label = None  # 最近用自動標記學會的，沒有正確答案的畫面就猜它
+        self.last_label = None  # 最近用自動標記學會的（或背景），沒有正確答案的畫面就猜它
+
+        # 沒看過和背景
+        self.gate = args.gate if self.has_teacher else "off"
+        self.has_background = not args.no_background
+        self.background = None  # 背景類別的 label
+        self.background_gt: set = set()  # 拍背景時畫面附的 gt：同一個資料夾的其他張也當成背景
+        self.gates: dict = {}  # ws → {gt, key, frames, at, result}
 
         # 訓練程序（worker）的狀態
         self.alive = True
@@ -149,14 +161,26 @@ class Sim:
             "num_classes": NUM_CLASSES, "input_size": 128, "mem_limit_mib": self.limit,
             "remat": self.remat, "state": self.state, "detail": self.detail,
             "learned": sorted(self.learned),
-            **self.teacher_fields(),
+            **self.extra_fields(),
         }
 
-    def teacher_fields(self) -> dict:
-        if not self.has_teacher:
-            return {}
-        return {"teacher": {"online": self.online, "model": "pe-core-s16"},
-                "names": {str(k): v for k, v in sorted(self.names.items())}}
+    def extra_fields(self) -> dict:
+        out = {}
+        if self.has_teacher:
+            out["teacher"] = {"online": self.online, "model": "pe-core-s16"}
+        if self.has_background:
+            out["background"] = self.background
+        if out:
+            out["names"] = {str(k): v for k, v in sorted(self.names.items())}
+        return out
+
+    def objects(self) -> list:
+        """學過的物件，不含背景"""
+        return sorted(self.learned - {self.background})
+
+    def free_label(self):
+        """從後面排，少佔到要手動學的"""
+        return next((c for c in reversed(range(NUM_CLASSES)) if c not in self.learned), None)
 
     def name_of(self, label: int) -> str:
         return self.names.get(label) or label_name(label)
@@ -174,7 +198,7 @@ class Sim:
     def set_state(self, state: str, detail: str = ""):
         self.state, self.detail = state, detail
         self.send_all({"type": "status", "state": state, "detail": detail, "remat": self.remat,
-                       **self.teacher_fields()})
+                       **self.extra_fields()})
 
     async def handler(self, ws):
         self.clients.add(ws)
@@ -201,6 +225,8 @@ class Sim:
                     await self._on_set_remat(ws, msg)
                 elif kind == "learn":
                     await self._on_learn(ws, msg)
+                elif kind == "learn_background" and self.has_background:
+                    await self._on_learn(ws, msg, background=True)
                 elif kind == "identify" and self.has_teacher:
                     await self._on_identify(ws, msg)
                 elif kind == "confirm" and self.has_teacher:
@@ -212,6 +238,7 @@ class Sim:
             pass
         finally:
             self.clients.discard(ws)
+            self.gates.pop(ws, None)
             if self.pending and self.pending["ws"] is ws:  # 沒有人可以回答了
                 self._drop_pending()
             log(f"client 離開：{peer}（剩 {len(self.clients)} 個）")
@@ -227,21 +254,30 @@ class Sim:
             log(f"remat {'開' if want else '關'}")
         self.set_state(self.state, self.detail)
 
-    async def _on_learn(self, ws, msg):
+    async def _on_learn(self, ws, msg, background=False):
         run = msg.get("run")
         label = msg.get("label")
+        if background:
+            label = self.background if self.background is not None else self.free_label()
         if self.state != "idle" or (self.task and not self.task.done()):
             await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "busy", "message": "樹莓派正在學習或載入中"})
             return
-        if not isinstance(label, int) or not 0 <= label < NUM_CLASSES:
-            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": f"label 要是 0–{NUM_CLASSES - 1}"})
+        if background and label is None:
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": f"{NUM_CLASSES} 個位置都用完了，沒有地方放背景"})
+            return
+        if not isinstance(label, int) or not 0 <= label < NUM_CLASSES or (label == self.background and not background):
+            text = "這個位置是背景" if label is not None and label == self.background else f"label 要是 0–{NUM_CLASSES - 1}"
+            await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": text})
             return
         frames = await self._checked_frames(ws, msg)
         if frames is None:
             return
         size = sum(len(f) for f in frames)
-        log(f"收到 learn {run}：{self.name_of(label)}，{len(frames)} 張（{msg.get('format')}，{size / 2**20:.1f} MB），remat {'開' if self.remat else '關'}")
-        self.task = asyncio.create_task(self._learn(run, label, len(frames), seen=set(frames)))
+        log(f"收到 {msg['type']} {run}：{BACKGROUND if background else self.name_of(label)}，{len(frames)} 張（{msg.get('format')}，{size / 2**20:.1f} MB），remat {'開' if self.remat else '關'}")
+        if background:
+            self._remember_background_gt(ws)
+        self.task = asyncio.create_task(self._learn(run, label, len(frames), name=BACKGROUND if background else None,
+                                                    seen=set(frames), background=background))
 
     async def _checked_frames(self, ws, msg):
         """learn、identify 的 frames；有問題就回 learn_failed 並回傳 None"""
@@ -293,15 +329,23 @@ class Sim:
             decision = "known" if match is not None else ("new", "unsure")[self.asked % 2]
             if match is None:
                 self.asked += 1
-        if not self.online or (decision == "known" and not self.learned):
+        if self.online and self.background is not None and (
+                decision == "background" or (decision == "known" and match == self.background)):
+            only_background, decision = True, "known"
+        else:
+            only_background = False
+        objects = self.objects()
+        if not self.online or decision == "background" or (decision == "known" and not only_background and not objects):
             decision = "unsure"
-        label = next((c for c in reversed(range(NUM_CLASSES)) if c not in self.learned), None)  # 從後面排，少佔到要手動學的
+        label = self.free_label()
         if decision == "new" and label is None:
             decision = "unsure"
 
         candidates = []
-        if self.online and self.learned:
-            pool = sorted(self.learned, key=lambda c: (c != match, c not in self.names, rng.random()))[:3]
+        if only_background:
+            candidates = [{"label": self.background, "name": BACKGROUND, "sim": 0.93}]
+        elif self.online and objects:
+            pool = sorted(objects, key=lambda c: (c != match, c not in self.names, rng.random()))[:3]
             top = {"known": 0.86, "unsure": 0.41, "new": 0.18}[decision]
             candidates = [{"label": c, "name": self.name_of(c), "sim": round(top - 0.07 * i - rng.uniform(0, 0.03), 2)}
                           for i, c in enumerate(pool)]
@@ -356,13 +400,17 @@ class Sim:
             await refuse("沒有學過這個物件")
             return
         p = self._drop_pending()
-        self.task = asyncio.create_task(self._learn(run, label, p["n"], name=name or None, seen=p["seen"], auto=True))
+        background = label is not None and label == self.background
+        if background:
+            self._remember_background_gt(ws)
+        self.task = asyncio.create_task(self._learn(run, label, p["n"], name=None if background else name or None,
+                                                    seen=p["seen"], auto=True, background=background))
 
     async def _on_rename(self, ws, msg):
         label, name = msg.get("label"), msg.get("name")
         name = name.strip() if isinstance(name, str) else None
-        if label not in self.learned or name is None or len(name) > NAME_MAX:
-            text = "沒有學過這個物件" if label not in self.learned else f"名稱要是 1–{NAME_MAX} 個字"
+        if label not in self.objects() or name is None or len(name) > NAME_MAX:
+            text = "背景不能改名" if label is not None and label == self.background else "沒有學過這個物件" if label not in self.learned else f"名稱要是 1–{NAME_MAX} 個字"
             await self.reply(ws, {"type": "error", "ref": "rename", "message": text})
             return
         if name:
@@ -387,17 +435,82 @@ class Sim:
             await asyncio.sleep(seconds)
             if self.activity == "infer":
                 self.activity = "idle"
-        gt = msg.get("gt")
-        await self.reply(ws, {"type": "prediction", "id": fid, "topk": self.predict(gt if isinstance(gt, int) else None),
-                              "infer_ms": round(seconds * 1000, 1)})
+        gt = msg.get("gt") if isinstance(msg.get("gt"), int) else None
+        what = self._subject(gt, msg["image"])
+        topk = self.predict(gt, empty=what is not None and what == self.background)
+        out = {"type": "prediction", "id": fid, "topk": topk, "infer_ms": round(seconds * 1000, 1)}
+        gate = self._gate(ws, gt, what, topk)
+        if gate:
+            out["gate"] = gate
+        await self.reply(ws, out)
+
+    # ------------------------------------------------------------------ 沒看過和背景（模擬）
+
+    def _remember_background_gt(self, ws):
+        gt = self.gates.get(ws, {}).get("gt")
+        if gt is not None and gt not in self.learned:
+            self.background_gt.add(gt)
+
+    def _subject(self, gt, image):
+        """這張畫面其實是哪個學過的類別（可能是背景），None 是沒看過。
+        真的樹莓派用 Jetson 的特徵比；這裡看畫面學過沒有，再看正確答案。
+        兩個都沒有（攝影機）就猜最近學會的那個，所以攝影機換了東西也看不出來，要試的話用 --gate"""
+        if self.background is not None and (image in self.seen.get(self.background, ()) or (gt in self.background_gt and gt not in self.learned)):
+            return self.background
+        if gt is not None:
+            return gt if gt in self.learned else None
+        return next((c for c, seen in self.seen.items() if image in seen), self.last_label)
+
+    def _gate(self, ws, gt, what, topk):
+        now = time.monotonic()
+        g = self.gates.setdefault(ws, {"gt": None, "key": None, "frames": 0, "at": -math.inf, "result": None})
+        g["gt"] = gt
+        if self.gate == "off" or not self.online:
+            g["result"] = None
+            return None
+        old, old_at = g["result"], g["at"]  # 比對要花時間，附的是上一次的結果
+        if now - g["at"] >= GATE_EVERY_S:
+            key = (gt, what)
+            g["frames"] = min(GATE_FRAMES, g["frames"] + 1) if key == g["key"] and now - g["at"] < 5 else 1
+            g["key"], g["at"] = key, now
+            g["result"] = self._decide_gate(what, topk[0]["label"], g["frames"])
+        if old is None or now - old_at > 5:
+            return None
+        return {**old, "age_s": round(now - old_at, 2)}
+
+    def _decide_gate(self, what, top, frames) -> dict:
+        decision = self.gate
+        near, sim = top if top in self.learned else None, 0.21  # 最像的學過類別
+        if decision == "auto":
+            if what is None:
+                decision = "new" if frames >= GATE_MIN_NEW and self.learned else "unsure"
+            else:
+                near, sim = what, 0.86
+                decision = "background" if what == self.background else "known"
+        elif decision == "mismatch":  # 像另一個物件，和分類的答案不同
+            near, sim = next((c for c in self.objects() if c != top), near), 0.74
+            decision = "known"
+        elif decision == "background":
+            near, sim = self.background, 0.93
+        elif decision == "known":
+            sim = 0.86
+        elif decision == "unsure":
+            sim = 0.45
+        out = {"decision": decision, "frames": frames}
+        if near is not None:
+            out.update(label=near, name=self.name_of(near), sim=round(sim + self.rng.uniform(-0.03, 0.03), 2))
+        return out
 
     # ------------------------------------------------------------------ 辨識（模擬）
 
-    def predict(self, gt: int | None) -> list:
+    def predict(self, gt: int | None, empty: bool = False) -> list:
         """學過的物件大多答對；沒學過的會被認成同一類裡學過的物件（真的模型也會這樣）"""
         rng = self.rng
-        pool = sorted(self.learned) or list(range(NUM_CLASSES))
-        if gt is not None and 0 <= gt < NUM_CLASSES:
+        everything = sorted(self.learned) or list(range(NUM_CLASSES))
+        pool = self.objects() or everything
+        if empty:
+            top, p1 = self.background, rng.uniform(0.8, 0.98)
+        elif gt is not None and 0 <= gt < NUM_CLASSES:
             if gt in self.learned:
                 siblings = [c for c in pool if c != gt and c // 5 == gt // 5]
                 top = gt if rng.random() < 0.95 or not siblings else rng.choice(siblings)
@@ -408,9 +521,9 @@ class Sim:
                 top = cands[gt % len(cands)]
                 p1 = rng.uniform(0.35, 0.7)
         else:
-            top = self.last_label if self.last_label in self.learned else pool[int(time.time() / 3) % len(pool)]
+            top = self.last_label if self.last_label in pool else pool[int(time.time() / 3) % len(pool)]
             p1 = rng.uniform(0.3, 0.6)
-        others = [c for c in pool if c != top]
+        others = [c for c in everything if c != top]
         others.sort(key=lambda c: (c // 5 != top // 5, rng.random()))
         rest = others[:4]
         left = 1 - p1
@@ -477,16 +590,17 @@ class Sim:
         bumps = 0.55 + 0.45 * abs(math.sin(math.pi * p * 4))
         return min(1.0, (0.35 + 0.65 * envelope) * bumps) if p < 0.97 else 0.05
 
-    async def _learn(self, run, label: int, n: int, name: str | None = None, seen=None, auto: bool = False):
+    async def _learn(self, run, label: int, n: int, name: str | None = None, seen=None, auto: bool = False,
+                     background: bool = False):
         old_name = self.names.get(label)
         if name:
             self.names[label] = name  # 一開始學就送出去，其他 client 才知道在學什麼
         ok = False
         try:
-            ok = await self._learn_steps(run, label, n)
+            ok = await self._learn_steps(run, label, n, background)
             if ok:
                 self.seen[label] = self.seen.get(label, set()) | (seen or set())
-                if auto:
+                if auto or background:
                     self.last_label = label
         finally:
             if not ok and name and label not in self.learned:  # 沒學成的新物件不留名稱
@@ -496,7 +610,7 @@ class Sim:
                     self.names.pop(label, None)
                 self.set_state(self.state, self.detail)
 
-    async def _learn_steps(self, run, label: int, n: int) -> bool:
+    async def _learn_steps(self, run, label: int, n: int, background: bool = False) -> bool:
         prof = self.prof
         loop = asyncio.get_running_loop()
         t0 = loop.time()
@@ -545,6 +659,8 @@ class Sim:
                 progress("train", s + 1, steps, loss=round(loss, 4))
 
             self.learned.add(label)
+            if background:
+                self.background = label
             self.learned_once = True
             train_s = elapsed()
             run_peak = self.run_peak
@@ -675,7 +791,7 @@ async def main_async(args):
         log(f"一開始學過的物件：{', '.join(label_name(c) for c in sorted(sim.learned)) or '沒有'}")
         if sim.has_teacher:
             how = {"auto": "看過的畫面認得，沒看過的輪流直接學、詢問"}.get(args.decide, f"一律 {args.decide}")
-            log(f"自動標記：{how if sim.online else 'Jetson 連不上，每次都要自己取名'}")
+            log(f"自動標記：{how if sim.online else 'Jetson 連不上，每次都要自己取名'}；即時把關：{sim.gate if sim.online else '沒有'}")
         log("Ctrl+C 結束")
         await sim.sampler()
 
@@ -693,8 +809,11 @@ def main():
     p.add_argument("--remat-off", action="store_true", help="一開始 remat 是關的")
     p.add_argument("--known", type=parse_known, default=[c * 5 for c in range(10)],
                    help="一開始學過的物件（0–49，逗號分隔），預設每類第 1 個，像 NICv2 的第 0 批")
-    p.add_argument("--decide", choices=["auto", "new", "known", "unsure"], default="auto",
-                   help="自動標記的判斷；auto：看過的畫面是 known，沒看過的輪流是 new、unsure")
+    p.add_argument("--decide", choices=["auto", "new", "known", "unsure", "background"], default="auto",
+                   help="自動標記的判斷；auto：看過的畫面是 known，沒看過的輪流是 new、unsure；background 要先拍過背景")
+    p.add_argument("--gate", choices=["auto", "new", "known", "unsure", "background", "mismatch", "off"], default="auto",
+                   help="即時把關的判斷；auto：學過的是 known，沒學過的看幾張後是 new；mismatch：像另一個物件；off：不附 gate")
+    p.add_argument("--no-background", action="store_true", help="不支援拍背景（hello 沒有 background 欄位）")
     p.add_argument("--teacher-offline", action="store_true", help="有自動標記，但 Jetson 連不上")
     p.add_argument("--no-teacher", action="store_true", help="沒有自動標記（hello 沒有 teacher 欄位）")
     p.add_argument("--teacher-s", type=float, default=1.5, help="老師回答要幾秒（不受 --speed 影響）")

@@ -312,3 +312,43 @@ client                                   樹莓派                          Jets
 
 成功就送 `status`（帶新的 `names`）。`name` 去掉頭尾空白後 1–24 個字；空字串表示改回預設名稱。
 `label` 必須是學過的，否則回 `error`（`ref: "rename"`）。
+
+## 沒看過和背景（v1 的擴充）
+
+分類模型一定會從學過的類別裡選一個。這兩個功能讓畫面可以說「沒看過」和「沒有物件」。
+
+### 即時把關：`prediction` 多一個 `gate`
+
+樹莓派在 `idle` 時，每隔約 0.6 秒把收到的最新一張 `frame` 交給 Jetson 算特徵，用最近 5 張的平均和已學物件比。
+每個 client 分開算；畫面換成別的東西時重新累積。
+
+```json
+{"type": "prediction", "id": 7, "topk": [{"label": 49, "prob": 0.98, "name": "滑鼠 #1"}], "infer_ms": 398.0,
+ "gate": {"decision": "new", "label": 49, "name": "滑鼠 #1", "sim": 0.21, "frames": 4, "age_s": 0.4}}
+```
+
+- `decision`：
+  - `new`：和學過的都不像。至少看了 3 張才會這樣說。
+  - `known`：像 `label` 這個物件。
+  - `unsure`：不確定，或張數還不夠。
+  - `background`：畫面是背景，沒有物件。
+- `label`、`name`、`sim`：最像的已學類別（包含背景）和相似度；沒有可以比的就省略。
+- `frames`：這次平均了幾張。`age_s`：最新一次比對距離現在幾秒。
+- 沒有 `gate` 欄位就是沒有把關（沒設 Jetson、Jetson 離線、還沒有結果，或結果超過 5 秒），client 照以前的方式顯示。
+- 有學過的物件還沒有特徵時，不會說 `new`，改回 `unsure`。
+
+### `learn_background`（client → 樹莓派）
+
+```json
+{"type": "learn_background", "run": "r5", "format": "png", "frames": ["<base64>", "…"]}
+```
+
+拍一段沒有物件的畫面當「背景」類別。沒有 Jetson 也能用。`frames` 和 `learn` 一樣，之後走一般的
+`learn_progress` → `learn_done`／`learn_failed`。`label` 由樹莓派決定；背景只有一個類別，再送一次就是補充新的背景。
+
+`hello`、`status` 多一個 `background`：背景類別的 label，還沒學過是 `null`。樹莓派端不支援時整個欄位省略，client 就不顯示背景按鈕。
+背景的名稱固定是「背景」，會出現在 `names` 裡，不能改名，也不會出現在 `proposal.candidates` 裡（下一條除外）。
+`topk[0]` 是背景時，client 顯示「沒有物件」。
+
+`identify` 看到的是背景時，`proposal` 是 `decision: "known"`，`candidates[0]` 是背景。使用者可以選「有東西，是新物件」，
+照一般的 `confirm`（`label: null`）；選「再學一次」就是補充背景。

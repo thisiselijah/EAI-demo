@@ -25,6 +25,7 @@ server.py：樹莓派端的 WebSocket server，訊息格式照 ../PROTOCOL.md。
 
 自動標記（選用）：加 --teacher http://<Jetson>:8770，把畫面交給 Jetson（../jetson/teacher_server.py）
 拿名稱建議和特徵，再和 objects.py 記的已學物件比，判斷是新的還是學過的。Jetson 連不上時其他功能照常。
+辨識時也會定期把最新的一張交給 Jetson，prediction 附上 gate（沒看過、背景…，見 PROTOCOL.md「沒看過和背景」）。
 
 第一次用某個權重時會先建 Rockmate 排程（在 cgroup 外，存進 EAI-project 的 outputs/remat_cache），
 之後直接載入。
@@ -57,7 +58,7 @@ try:
 except ImportError as err:  # pragma: no cover
     sys.exit(f"缺少套件（{err.name}）：用 uv run --project ~/EAI-project --extra remat --with \"websockets>=14\" 啟動")
 
-from objects import NAME_MAX, Novelty, Registry, clean_name
+from objects import BACKGROUND, NAME_MAX, Novelty, Registry, Window, clean_name
 
 HERE = Path(__file__).resolve().parent
 
@@ -81,6 +82,14 @@ PROPOSAL_EXPIRES_S = 120.0
 TRUST_MARGIN = 0.02
 TRUST_AGREE = 0.5
 UNNAMED = "未命名"
+
+# 即時把關（平均幾張、換畫面和背景的門檻在 objects.py）
+GATE_EVERY_S = 0.6  # 多久問一次 Jetson，一次一張（約 0.35 s）
+GATE_MIN_FRAMES = 3  # 至少平均幾張才說「沒看過」。CORe50 舊物件換背景被誤說沒看過：1 張 45%、3 張 19%、5 張 10%
+GATE_VALID_S = 5.0  # 結果超過多久就不附在 prediction 裡
+GATE_GAP_S = 2.0  # client 停這麼久沒送畫面，就重新累積
+GATE_TIMEOUT_S = 2.0  # 比 identify 短，Jetson 卡住時才不會讓 identify 等太久
+GATE_RETRY_S = 3.0  # 失敗後隔多久再試
 
 CATEGORIES = ["插頭轉接器", "手機", "剪刀", "燈泡", "罐子", "眼鏡", "球", "麥克筆", "杯子", "遙控器"]
 
@@ -271,15 +280,15 @@ class Teacher:
             raise ValueError("回覆不是 JSON 物件")
         return msg
 
-    def _health(self) -> str:
-        model = self._json("/health", TEACHER_HEALTH_TIMEOUT_S)["model"]
+    def _health(self, timeout=TEACHER_HEALTH_TIMEOUT_S) -> str:
+        model = self._json("/health", timeout)["model"]
         if not isinstance(model, str) or not model.isprintable():
             raise ValueError("model 不是文字")
         return model
 
-    def _label(self, clip: np.ndarray) -> dict:
-        model = self._health()  # 先確認還在，也確認特徵是哪個模型算的
-        r = self._json("/label", TEACHER_LABEL_TIMEOUT_S, clip.tobytes(),
+    def _label(self, clip: np.ndarray, health_s=TEACHER_HEALTH_TIMEOUT_S, label_s=TEACHER_LABEL_TIMEOUT_S) -> dict:
+        model = self._health(health_s)  # 先確認還在，也確認特徵是哪個模型算的
+        r = self._json("/label", label_s, clip.tobytes(),
                        {"X-Shape": ",".join(map(str, clip.shape[:3])), "Content-Type": "application/octet-stream"})
         e = np.asarray(r["embedding"], np.float32)
         if e.ndim != 1 or not e.size or not np.isfinite(e).all() or not e.any():
@@ -314,6 +323,30 @@ class Teacher:
 
     async def label(self, clip: np.ndarray) -> dict:
         return await self._call(self._label, clip)
+
+    async def glance(self, img: np.ndarray) -> dict:
+        """即時把關的一張。失敗時不改 online：偶爾慢一次不算離線，真的離線由定期檢查判斷"""
+        async with self.lock:
+            try:
+                out = await asyncio.wait_for(
+                    asyncio.to_thread(self._label, img[None], GATE_TIMEOUT_S, GATE_TIMEOUT_S), GATE_TIMEOUT_S)
+            except (OSError, asyncio.TimeoutError, http.client.HTTPException,
+                    ValueError, KeyError, TypeError, AttributeError) as err:
+                raise TeacherError(str(err) or type(err).__name__) from err
+            self.online, self.model = True, out["model"]
+            return out
+
+
+class Gate:
+    """一個 client 的即時把關"""
+
+    def __init__(self, asked: float = 0.0):
+        self.window = Window()
+        self.frame: np.ndarray | None = None  # 還沒問過 Jetson 的最新一張
+        self.frame_t = 0.0  # 最後一次收到畫面的時間
+        self.asked = asked  # 上次輪到這個 client 的時間
+        self.result: dict | None = None
+        self.result_t = 0.0
 
 
 class Server:
@@ -352,6 +385,12 @@ class Server:
         self.filling = False
         self.fill_after = 0.0
 
+        # 即時把關
+        self.gates: dict = {}  # ws → Gate
+        self.gating = False  # 正在幫即時把關問 Jetson
+        self.gate_failed = False  # 上一次失敗了；連續失敗只記一次 log
+        self.reset_worker = args.reset
+
         # 記憶體
         self.mem = 0.0
         self.mem_peak = 0.0
@@ -371,8 +410,8 @@ class Server:
         }
 
     def label_info(self) -> dict:
-        """hello、status 的 teacher 和 names；沒有設定 Jetson、也沒有自訂名稱時都省略"""
-        out = {}
+        """hello、status 的 background、teacher 和 names；沒有設定 Jetson、也沒有自訂名稱時省略後兩個"""
+        out = {"background": self.objects.background}
         if self.teacher:
             out["teacher"] = self.teacher.info()
         names = dict(self.objects.names)
@@ -440,7 +479,7 @@ class Server:
                     await self._on_frame(ws, msg)
                 elif kind == "set_remat":
                     await self._on_set_remat(ws, msg)
-                elif kind == "learn":
+                elif kind in ("learn", "learn_background"):
                     await self._on_learn(ws, msg)
                 elif kind == "identify" and self.teacher:
                     await self._on_identify(ws, msg)
@@ -452,6 +491,7 @@ class Server:
             pass
         finally:
             self.clients.discard(ws)
+            self.gates.pop(ws, None)
             if self.infer_waiter and self.infer_waiter[0] is ws:
                 self.infer_waiter = (None, self.infer_waiter[1])  # worker 的結果照收，只是不回
             if self.ident and self.ident["ws"] is ws:
@@ -485,22 +525,32 @@ class Server:
             await self.reply(ws, {"type": "error", "ref": "frame", "message": "frame 的 image 不是 base64 的 PNG／JPEG"})
             await self.reply(ws, {"type": "prediction", "id": fid, "skipped": "bad_image"})
             return
+        self._gate_frame(ws, img)
         self.infer_waiter = (ws, fid)
         if not await self.to_worker({"op": "infer", "id": fid, **pack([img])}):
             self.infer_waiter = None
             await self.reply(ws, {"type": "prediction", "id": fid, "skipped": "busy"})
 
     async def _on_learn(self, ws, msg):
-        run, label = msg.get("run"), msg.get("label")
+        """learn 和 learn_background；背景的 label 由這裡決定"""
+        run, label, background = msg.get("run"), msg.get("label"), msg["type"] == "learn_background"
         if self.state != "idle" or self.run is not None or not self.ready:
             await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "busy", "message": "樹莓派正在學習或載入中"})
             return
         frames = msg.get("frames")
-        why = frames_error(frames) if is_label(label) else f"label 要是 0–{NUM_CLASSES - 1}"
+        if background:
+            label = self.objects.background if self.objects.background is not None else self._free_label()
+            why = frames_error(frames) or (f"{NUM_CLASSES} 個位置都用完了，不能再加背景" if label is None else None)
+        elif not is_label(label):
+            why = f"label 要是 0–{NUM_CLASSES - 1}"
+        elif label == self.objects.background:
+            why = f"label {label} 是背景，要用「學背景」"
+        else:
+            why = frames_error(frames)
         if why:
             await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": why})
             return
-        r = self.run = self._new_run(run, label)  # 先佔住，解碼期間不能再開一次
+        r = self.run = self._new_run(run, label, background=background)  # 先佔住，解碼期間不能再開一次
         self.set_state("learning", f"學習 {r['title']}（解碼 {len(frames)} 張）")
         images, why = await decode_frames(frames)
         if self.run is not r:  # 解碼期間 worker 結束了，已經回過 learn_failed
@@ -511,14 +561,17 @@ class Server:
             await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "bad_request", "message": why})
             return
         size = sum(len(f) for f in frames)
-        log(f"收到 learn {run}：{r['title']}，{len(frames)} 張（{size / 2**20:.1f} MB）")
+        log(f"收到 {msg['type']} {run}：{r['title']}，{len(frames)} 張（{size / 2**20:.1f} MB）")
         await self._start_learn(ws, r, images)
 
-    def _new_run(self, run, label: int, name: str | None = None, auto_name: bool = False, emb=None) -> dict:
-        """name、emb 學完才登記；emb 是（老師模型, 特徵），None 表示還要問 Jetson"""
+    def _new_run(self, run, label: int, name: str | None = None, auto_name: bool = False, emb=None,
+                 background: bool = False) -> dict:
+        """name、emb、background 學完才登記；emb 是（老師模型, 特徵），None 表示還要問 Jetson"""
+        if background:
+            name = BACKGROUND
         return {"run": run, "label": label, "remat": self.remat, "t0": time.monotonic(), "peak": self.mem,
                 "peak_before": self.mem_peak, "encode_s": None, "title": name or self.name_of(label),
-                "name": name, "auto_name": auto_name, "emb": emb, "clip": None}
+                "name": name, "auto_name": auto_name, "emb": emb, "clip": None, "background": background}
 
     async def _start_learn(self, ws, r: dict, images: list):
         self.run = r
@@ -549,7 +602,7 @@ class Server:
     async def poll_teacher(self):
         """定期檢查 Jetson；連不連得到、模型有變就送 status，連得到時補算還沒有的特徵"""
         while True:
-            if not self.teacher.lock.locked():
+            if not self.teacher.lock.locked() or self.gating:  # 即時把關很短，等它；一直跳過會沒人檢查
                 try:
                     await self.teacher.check()
                 except TeacherError as err:
@@ -632,12 +685,16 @@ class Server:
                 self._end_identify("error", f"{type(err).__name__}: {err}")
 
     async def _propose(self, job: dict, images: list, seen: dict | None):
-        decision, sims, emb, base, trusted = "unsure", [], None, UNNAMED, False
+        decision, sims, back, emb, base, trusted = "unsure", [], None, None, UNNAMED, False
         if seen:
             emb = (seen["model"], seen["embedding"])
-            decision, sims = self.objects.match(*emb, self._get_novelty(seen["model"]), self.learned)
+            decision, sims, back = self.objects.match(*emb, self._get_novelty(seen["model"]), self.learned)
             base = seen["names"][0]["zh"]
             trusted = seen["margin"] >= TRUST_MARGIN and seen["agree"] >= TRUST_AGREE
+        found = decision + (f"，最像 {self.name_of(sims[0][0])}（{sims[0][1]:.2f}）" if sims else "") \
+            + (f"，背景 {back:.2f}" if back is not None else "")
+        if decision == "background":  # 協定裡算 known，第一個候選是背景；使用者可以說有東西
+            decision, sims = "known", [(self.objects.background, back), *sims]
         label = self._free_label()
         name = None if label is None else self._unique_name(base)
         auto = decision == "new" and trusted and label is not None
@@ -647,8 +704,7 @@ class Server:
             "candidates": [{"label": n, "name": self.name_of(n), "sim": round(s, 3)} for n, s in sims[:3]],
             "names": seen["names"] if seen else [], "expires_s": PROPOSAL_EXPIRES_S,
         }
-        log(f"identify {job['run']}：{decision}" + (f"，最像 {self.name_of(sims[0][0])}（{sims[0][1]:.2f}）" if sims else "")
-            + (f"，{base} margin {seen['margin']:.3f} agree {seen['agree']:.2f}" if seen else "，沒有老師")
+        log(f"identify {job['run']}：{found}" + (f"，{base} margin {seen['margin']:.3f} agree {seen['agree']:.2f}" if seen else "，沒有老師")
             + ("，直接學" if auto else "，等使用者回答"))
         if auto:
             r = self._new_run(job["run"], label, name, emb=emb)
@@ -688,6 +744,8 @@ class Server:
         name = msg.get("name")
         if isinstance(name, str) and not name.strip():
             name = None  # 空白當成省略
+        if is_label(label) and label == p["label"]:
+            label = None  # 詢問時是空位，所以是指新物件；等回答時可能已經被別的物件或背景用掉
         if action != "learn":
             await refuse("action 要是 learn 或 cancel")
             return
@@ -695,14 +753,15 @@ class Server:
             await refuse(f"名稱要是 1–{NAME_MAX} 個字")
             return
         name = clean_name(name)
-        if label is not None and not (is_label(label) and (label in self.learned or label == p["label"])):
+        if label is not None and not (is_label(label) and label in self.learned):
             await refuse("label 要是學過的物件")
             return
         if self.state != "idle" or not self.ready or self.run:
             await self.reply(ws, {"type": "learn_failed", "run": run, "reason": "busy", "message": "樹莓派正在學習或載入中"})
             return
         auto_name = False
-        if label is None or label not in self.learned:
+        background = label is not None and label == self.objects.background  # 名稱固定，msg 的 name 不用
+        if label is None:
             # 等回答的期間可能有人手動學了別的，位置和名稱要重新確認
             label = p["label"] if p["label"] not in self.learned else self._free_label()
             if label is None:
@@ -711,13 +770,16 @@ class Server:
             if name is None or name == p["name"]:
                 name = self._unique_name(p["base"])
                 auto_name = p["emb"] is None  # Jetson 回來後換成老師建議的名稱
-        await self._start_learn(ws, self._new_run(run, label, name, auto_name, p["emb"]), p["images"])
+        await self._start_learn(ws, self._new_run(run, label, name, auto_name, p["emb"], background),
+                                p["images"])
 
     async def _on_rename(self, ws, msg):
         label, name = msg.get("label"), msg.get("name")
         why = None
         if not is_label(label) or label not in self.learned:
             why = "只能改學過的物件的名稱"
+        elif label == self.objects.background:
+            why = "背景不能改名"
         elif not isinstance(name, str) or (name.strip() and clean_name(name) is None):
             why = f"名稱要是 1–{NAME_MAX} 個字"
         else:
@@ -734,7 +796,9 @@ class Server:
     def _remember(self, r: dict):
         """學完才登記名稱和特徵；還沒有特徵的先把畫面存起來，交給 _fill"""
         try:
-            if r["name"] is not None:
+            if r["background"]:
+                self.objects.set_background(r["label"])
+            elif r["name"] is not None:
                 self.objects.set_name(r["label"], r["name"], r["auto_name"])
             if r["emb"] is not None:
                 self.objects.add_clip(r["label"], *r["emb"])
@@ -781,6 +845,85 @@ class Server:
             self.filling = False
             self._teacher_changed()
 
+    # ------------------------------------------------------------------ 即時把關
+
+    def _gate_frame(self, ws, img: np.ndarray):
+        """記下這個 client 最新的一張，等 poll_gate 來拿"""
+        if not self.teacher:
+            return
+        now, g = time.monotonic(), self.gates.get(ws)
+        if g is None or now - g.frame_t > GATE_GAP_S:
+            g = self.gates[ws] = Gate(g.asked if g else 0.0)
+        g.frame, g.frame_t = img, now
+
+    async def poll_gate(self):
+        """定期拿一張畫面問 Jetson；沒有 client 送畫面時什麼都不做"""
+        while True:
+            t0, wait = time.monotonic(), GATE_EVERY_S
+            try:
+                await self._gate_once()
+            except Exception as err:  # noqa: BLE001  少一次把關沒關係，不能停下來
+                wait = GATE_RETRY_S
+                if not self.gate_failed:
+                    self.gate_failed = True
+                    log(f"即時把關失敗，先不附 gate：{err if isinstance(err, TeacherError) else repr(err)}")
+            await asyncio.sleep(max(0.05, t0 + wait - time.monotonic()))
+
+    async def _gate_once(self):
+        # identify、學習、補算特徵優先：它們在等或在用 Jetson 時不開始，所以最多只會讓它們等一張
+        if self.state != "idle" or self.run or self.ident or self.filling \
+                or not self.teacher.online or self.teacher.lock.locked():
+            return
+        now = time.monotonic()
+        ready = [(g.asked, i, ws) for i, (ws, g) in enumerate(self.gates.items())
+                 if g.frame is not None and now - g.frame_t <= GATE_GAP_S]
+        if not ready:
+            return
+        ws = min(ready)[2]  # 最久沒輪到的 client
+        g = self.gates[ws]
+        img, g.frame, g.asked = g.frame, None, now
+        self.gating = True
+        try:
+            seen = await self.teacher.glance(img)
+        except TeacherError:
+            g.result = None
+            raise
+        finally:
+            self.gating = False
+        if self.gate_failed:
+            self.gate_failed = False
+            log("即時把關恢復了")
+        self._teacher_changed()
+        if self.gates.get(ws) is not g:  # 等的時候斷線、停了一陣子，或學了新的東西
+            return
+        now = time.monotonic()
+        if now - g.result_t > GATE_VALID_S:  # Jetson 斷了一陣子，之前的畫面太舊
+            g.window = Window()
+        novelty = self._get_novelty(seen["model"])
+        e = g.window.add(seen["model"], seen["embedding"], novelty)
+        decision, sims, back = self.objects.match(seen["model"], e, novelty, self.learned)
+        if decision == "new" and len(g.window) < GATE_MIN_FRAMES:
+            decision = "unsure"
+        best = sims[0] if sims else None
+        if back is not None and decision != "known" and (best is None or back > best[1]):
+            best = (self.objects.background, back)  # known 時 label 一定是那個物件
+        g.result = {"decision": decision, "best": best, "frames": len(g.window)}
+        g.result_t = now
+
+    def gate_info(self, ws) -> dict:
+        """prediction 的 gate 欄位；沒有可用的結果就是空的"""
+        g = self.gates.get(ws)
+        if g is None or g.result is None or not self.teacher.online:
+            return {}
+        age = time.monotonic() - g.result_t
+        if age > GATE_VALID_S:
+            return {}
+        out = {"decision": g.result["decision"]}
+        if g.result["best"]:
+            label, sim = g.result["best"]
+            out.update(label=label, name=self.name_of(label), sim=round(sim, 3))
+        return {"gate": {**out, "frames": g.result["frames"], "age_s": round(age, 2)}}
+
     # ------------------------------------------------------------------ worker
 
     def worker_cmd(self, prepare: bool) -> list[str]:
@@ -789,7 +932,7 @@ class Server:
                "--reserve-mib", str(a.reserve_mib), "--solver", a.solver, "--total-gib", str(a.limit / 1024)]
         if prepare:
             return cmd + ["--prepare"]
-        if a.reset:
+        if self.reset_worker:
             cmd.append("--reset")
         if a.no_remat:
             cmd.append("--no-remat")
@@ -877,6 +1020,7 @@ class Server:
             self.ready = True
             self.crashes.clear()
             self.learned = msg.get("learned", [])
+            self.gates.clear()
             try:
                 gone = self.objects.keep_only(self.learned)
                 if gone:
@@ -903,7 +1047,7 @@ class Server:
                 else:
                     names = self.objects.names
                     out.update(topk=[{**t, "name": names[t["label"]]} if t["label"] in names else t for t in msg["topk"]],
-                               infer_ms=msg["infer_ms"])
+                               infer_ms=msg["infer_ms"], **self.gate_info(waiter[0]))
                 self.spawn(self.reply(waiter[0], out))
         elif ev == "progress" and self.run:
             r = self.run
@@ -921,6 +1065,9 @@ class Server:
             peak = self.run_peak(r)
             train_s = round(time.monotonic() - r["t0"], 2)
             self.learned = msg.get("learned", self.learned)
+            # worker 存過新的狀態了，之後重啟（例如 OOM）要接著用。在這之前重啟仍然要 --reset，否則會載回舊的
+            self.reset_worker = False
+            self.gates.clear()  # 可以比的東西變了，重新累積
             self._remember(r)
             self.send_all({"type": "learn_done", "run": r["run"], "label": r["label"], "remat": r["remat"],
                            "train_s": train_s, "encode_s": r["encode_s"] or msg.get("encode_s"),
@@ -1065,6 +1212,7 @@ async def main_async(args):
         if srv.teacher:
             log(f"自動標記：Jetson 在 {srv.teacher.url}")
             srv.spawn(srv.poll_teacher())
+            srv.spawn(srv.poll_gate())
         sampler = srv.spawn(srv.sampler())
         await stop.wait()
         log("結束中")
